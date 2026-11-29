@@ -3,20 +3,11 @@ import Dexie from "dexie";
 
 export const db = new Dexie("SmartBizDatabase");
 
-const syncTables = [
-  "products",
-  "customers",
-  "sales",
-  "expenses",
-  "payments",
-  "bankTransactions",
-  "stockPurchases",
-  "stockBatches",
-  "financialAccounts",
-  "financialTransactions",
-  "stockTransfers",
-  "productVariants",
-  "dailyBalances"
+export const syncTables = [
+  "products", "customers", "sales", "expenses", "payments",
+  "bankTransactions", "stockPurchases", "stockBatches",
+  "financialAccounts", "financialTransactions", "stockTransfers",
+  "productVariants", "dailyBalances"
 ];
 
 // DATABASE VERSION 1
@@ -103,7 +94,7 @@ db.version(7).stores({
   });
 });
 
-// DATABASE VERSION 8
+// DATABASE VERSION 8 - CLOUD IDENTITY
 db.version(8).stores({
   products: "++id, syncId, name, category, sku, createdAt",
   customers: "++id, syncId, name, phone",
@@ -119,9 +110,7 @@ db.version(8).stores({
 }).upgrade(async tx => {
   for (const tableName of tx.storeNames.filter(name => syncTables.includes(name))) {
     await tx.table(tableName).toCollection().modify(record => {
-      if (!record.syncId) {
-        record.syncId = crypto.randomUUID();
-      }
+      if (!record.syncId) record.syncId = crypto.randomUUID();
     });
   }
 });
@@ -139,25 +128,15 @@ db.version(9).stores({
   financialAccounts: "++id, syncId, name, type, provider, createdAt, updatedAt",
   financialTransactions: "++id, syncId, accountId, transactionType, category, referenceId, transactionDate, createdAt, updatedAt",
   stockTransfers: "++id, syncId, productId, fromLocation, toLocation, transferDate, createdAt, updatedAt",
-
   syncDeletions: "++id, syncId, entityType, deletedAt",
   syncMeta: "&key"
 }).upgrade(async tx => {
   const now = new Date().toISOString();
-
   for (const tableName of tx.storeNames.filter(name => syncTables.includes(name))) {
     await tx.table(tableName).toCollection().modify(record => {
-      if (!record.syncId) {
-        record.syncId = crypto.randomUUID();
-      }
-
-      if (!record.createdAt) {
-        record.createdAt = now;
-      }
-
-      if (!record.updatedAt) {
-        record.updatedAt = record.createdAt || now;
-      }
+      if (!record.syncId) record.syncId = crypto.randomUUID();
+      if (!record.createdAt) record.createdAt = now;
+      if (!record.updatedAt) record.updatedAt = record.createdAt || now;
     });
   }
 });
@@ -171,12 +150,12 @@ db.version(10).stores({
 db.version(11).stores({
   dailyBalances: "++id, &balanceDate, status, createdAt"
 });
+
 // DATABASE VERSION 12 - DAILY BALANCE CLOUD SYNCHRONIZATION
 db.version(12).stores({
   dailyBalances: "++id, &balanceDate, status, createdAt, syncId"
 }).upgrade(async tx => {
   const now = new Date().toISOString();
-
   await tx.table("dailyBalances").toCollection().modify(record => {
     if (!record.syncId) record.syncId = crypto.randomUUID();
     if (!record.createdAt) record.createdAt = now;
@@ -184,25 +163,37 @@ db.version(12).stores({
   });
 });
 
-// While the sync engine writes records that came from the cloud it must keep
-// the original updatedAt value, otherwise every device would think its copy is
-// "newer" and the devices would keep overwriting each other.
+// DATABASE VERSION 13 - REPAIR AND COMPLETE SYNC IDENTITIES
+db.version(13).stores({}).upgrade(async tx => {
+  const now = new Date().toISOString();
+
+  for (const tableName of tx.storeNames.filter(name => syncTables.includes(name))) {
+    const seen = new Set();
+
+    await tx.table(tableName).toCollection().modify(record => {
+      if (!record.syncId) record.syncId = crypto.randomUUID();
+      if (seen.has(record.syncId)) record.syncId = crypto.randomUUID();
+
+      seen.add(record.syncId);
+
+      if (!record.createdAt) record.createdAt = now;
+      if (!record.updatedAt) record.updatedAt = record.createdAt || now;
+    });
+  }
+});
+
+// While the sync engine writes cloud records, retain their original updatedAt.
 export const syncState = { applying: false };
 
-// AUTOMATIC UUID AND CHANGE TIMESTAMPS
+// Automatic UUID and change timestamps.
 for (const tableName of syncTables) {
   const table = db.table(tableName);
 
-  table.hook("creating", function (primaryKey, record) {
+  table.hook("creating", function (_primaryKey, record) {
     const now = new Date().toISOString();
 
-    if (!record.syncId) {
-      record.syncId = crypto.randomUUID();
-    }
-
-    if (!record.createdAt) {
-      record.createdAt = now;
-    }
+    if (!record.syncId) record.syncId = crypto.randomUUID();
+    if (!record.createdAt) record.createdAt = now;
 
     if (syncState.applying && record.updatedAt) return;
 
@@ -219,32 +210,25 @@ for (const tableName of syncTables) {
   });
 }
 
-// RECORD DELETION FOR LATER CLOUD SYNCHRONIZATION
-// Use this helper instead of directly calling table.delete().
+// Record deletion for later cloud synchronization.
 export async function deleteWithSync(tableName, id) {
   if (!syncTables.includes(tableName)) {
     throw new Error("Invalid synchronization table: " + tableName);
   }
 
-  await db.transaction(
-    "rw",
-    db.table(tableName),
-    db.syncDeletions,
-    async () => {
-      const record = await db.table(tableName).get(id);
+  await db.transaction("rw", db.table(tableName), db.syncDeletions, async () => {
+    const record = await db.table(tableName).get(id);
 
-      if (!record) return;
+    if (!record) return;
 
-      await db.syncDeletions.add({
-        syncId: record.syncId,
-        entityType: tableName,
-        deletedAt: new Date().toISOString()
-      });
+    await db.syncDeletions.add({
+      syncId: record.syncId,
+      entityType: tableName,
+      deletedAt: new Date().toISOString()
+    });
 
-      await db.table(tableName).delete(id);
-    }
-  );
+    await db.table(tableName).delete(id);
+  });
 }
 
-export { syncTables };
 export default db;
