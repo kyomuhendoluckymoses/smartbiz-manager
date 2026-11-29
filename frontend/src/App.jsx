@@ -6,7 +6,7 @@ import {
 } from "lucide-react";
 
 import { db, deleteWithSync } from "./db";
-import { syncLocalToCloud } from "./lib/sync";
+import { syncLocalToCloud as syncToCloud } from "./lib/sync";
 import { supabase, supabaseUrl, supabaseKey } from "./lib/supabase";
 import "./App.css";
 
@@ -3520,6 +3520,7 @@ function App() {
 }
 
 export default App;
+
 
 
 
