@@ -6,8 +6,9 @@ import {
 } from "lucide-react";
 
 import { db, deleteWithSync } from "./db";
-import { syncLocalToCloud as syncToCloud } from "./lib/sync";
+import { syncLocalToCloud } from "./lib/sync";
 import { supabase, supabaseUrl, supabaseKey } from "./lib/supabase";
+import ProtectedCleanup from "./ProtectedCleanup";
 import "./App.css";
 
 const money = (amount) =>
@@ -20,7 +21,7 @@ const money = (amount) =>
 const today = () => new Date().toISOString().slice(0, 10);
 
 const emptySale = {
-  productId: "", quantity: "1", sellingPrice: "", location: "Main Shop", customerName: "",
+  productId: "", productSize: "", quantity: "1", sellingPrice: "", location: "Main Shop", customerName: "",
   customerPhone: "", saleType: "Cash Sale",
   amountPaid: "", paymentMethod: "Cash", financialAccountId: "", dueDate: ""
 };
@@ -41,6 +42,40 @@ const emptyPurchase = {
 };
 
 function App() {
+  const [session, setSession] = useState(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authEmail, setAuthEmail] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+
+    const { data: sub } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      if (active) setSession(nextSession || null);
+    });
+
+    supabase.auth.getSession()
+      .then(({ data, error: sessionError }) => {
+        if (sessionError) throw sessionError;
+        if (active) setSession(data.session || null);
+      })
+      .catch((sessionError) => {
+        console.error("SmartBiz session check failed:", sessionError);
+      })
+      .finally(() => {
+        if (active) setAuthChecked(true);
+      });
+
+    return () => {
+      active = false;
+      sub.subscription.unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (session) loadData();
+  }, [session]);
   const [activePage, setActivePage] = useState("Dashboard");
   const [hasEntered, setHasEntered] = useState(false);
   const [showMoreMenu, setShowMoreMenu] = useState(false);
@@ -97,9 +132,14 @@ function App() {
   const [bankTransactions, setBankTransactions] = useState([]);
   const [stockPurchases, setStockPurchases] = useState([]);
   const [stockBatches, setStockBatches] = useState([]);
+  const [productVariants, setProductVariants] = useState([]);
+  const [variantRows, setVariantRows] = useState([{ name: "", quantity: "" }]);
   const [stockTransfers, setStockTransfers] = useState([]);
   const [financialAccounts, setFinancialAccounts] = useState([]);
   const [financialTransactions, setFinancialTransactions] = useState([]);
+  const [dailyBalances, setDailyBalances] = useState([]);
+  const [dailyBalanceDate, setDailyBalanceDate] = useState(today());
+  const [dailyOpeningCashInput, setDailyOpeningCashInput] = useState("0");
 
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
@@ -112,6 +152,7 @@ function App() {
 
   const [editingProductId, setEditingProductId] = useState(null);
   const [pendingDeleteId, setPendingDeleteId] = useState(null);
+  const [pendingDeleteExpenseId, setPendingDeleteExpenseId] = useState(null);
   const [deleteEmail, setDeleteEmail] = useState("");
   const [deletePassword, setDeletePassword] = useState("");
   const [deleteBusy, setDeleteBusy] = useState(false);
@@ -121,6 +162,7 @@ function App() {
   });
 
   const [saleForm, setSaleForm] = useState(emptySale);
+  const [saleProductSearch, setSaleProductSearch] = useState("");
   const [expenseForm, setExpenseForm] = useState(emptyExpense);
   const [bankForm, setBankForm] = useState(emptyBank);
 
@@ -131,18 +173,18 @@ function App() {
     openingBalance: "0"
   });
   const [purchaseForm, setPurchaseForm] = useState(emptyPurchase);
-  const [purchaseItems, setPurchaseItems] = useState([{ productId: "", productName: "", quantity: "", buyingPrice: "",  }]);
+  const [purchaseItems, setPurchaseItems] = useState([{ productId: "", productName: "", quantity: "", buyingPrice: "", sellingPrice: "" }]);
 
   const [paymentForm, setPaymentForm] = useState({
     saleId: "", amount: "", paymentMethod: "Cash", financialAccountId: ""
   });
-  const [transferForm, setTransferForm] = useState({
+  const [transferForm, setTransferForm] = useState(() => ({
     productId: "",
     quantity: "",
     fromLocation: "Main Shop",
     toLocation: "Second Shop",
     transferDate: new Date().toISOString().slice(0, 10)
-  });
+  }));
 
   const menu = [
     { name: "Dashboard", icon: LayoutDashboard },
@@ -160,6 +202,7 @@ function App() {
     { name: "Expenses", icon: Wallet },
     { name: "Banking", icon: Landmark },
     { name: "Financial Management", icon: Wallet },
+    { name: "Daily Sales", icon: ChartNoAxesCombined },
     { name: "Reports", icon: ChartNoAxesCombined },
     { name: "Settings", icon: Settings }
   ];
@@ -167,7 +210,7 @@ function App() {
   // FIFO: create opening batches only for products without batches.
   async function migrateExistingStock() {
     await db.transaction(
-      "rw", db.products, db.stockPurchases, db.stockBatches,
+      "rw", db.products, db.stockPurchases, db.stockBatches, db.productVariants,
       async () => {
         const allProducts = await db.products.toArray();
 
@@ -189,10 +232,7 @@ function App() {
           );
 
           if (openingQuantity > 0) {
-            const openingCost =
-              product.name?.toLowerCase() === "mattress"
-                ? 180000
-                : Number(product.buyingPrice || 0);
+            const openingCost = Number(product.buyingPrice || 0);
 
             await db.stockBatches.add({
               productId: product.id,
@@ -203,6 +243,7 @@ function App() {
               unitCost: openingCost,
               purchaseDate: "2000-01-01",
               createdAt: new Date().toISOString(),
+              receivedAt: "2000-01-01T00:00:00.000Z",
               location: "Main Shop",
               batchType: "Opening stock"
             });
@@ -218,6 +259,7 @@ function App() {
               unitCost: Number(purchase.buyingPrice || 0),
               purchaseDate: purchase.purchaseDate || today(),
               createdAt: purchase.createdAt || new Date().toISOString(),
+              receivedAt: purchase.createdAt || (purchase.purchaseDate ? `${purchase.purchaseDate}T00:00:00.000Z` : "2000-01-01T00:00:00.000Z"),
               location: "Main Shop",
               batchType: "Stock purchase"
             });
@@ -227,14 +269,37 @@ function App() {
     );
   }
 
-  // LOAD DATA
-  async function loadData() {
-    setLoading(true);
+  // LOAD DATA - TWO-WAY SYNC WITH THE CLOUD, THEN SHOW LOCAL RECORDS
+  async function loadData(options) {
+    const silent = options?.silent === true;
+
+    if (!silent) setLoading(true);
+    if (!silent) setError("");
+
+    let syncProblem = "";
 
     try {
+      if (navigator.onLine) {
+        // A sync problem must never stop the app from showing local records.
+        try {
+          const result = await syncLocalToCloud();
+          console.log("SmartBiz sync completed:", result);
+
+          if (result.warnings?.length) {
+            syncProblem = result.warnings[0];
+          }
+        } catch (syncErr) {
+          console.error("SmartBiz sync error:", syncErr);
+          syncProblem = "Cloud sync problem: " + (syncErr?.message || syncErr);
+        }
+      } else {
+        console.warn("Device is offline. Loading locally saved records.");
+      }
+
+      // Run stock migration only after cloud records have been restored.
       await migrateExistingStock();
 
-      const [p, s, c, pay, ex, bank, purchases, batches, accounts, transactions, transfers] =
+      const [p, s, c, pay, ex, bank, purchases, batches, variants, accounts, transactions, transfers, daily] =
         await Promise.all([
           db.products.toArray(),
           db.sales.orderBy("createdAt").reverse().toArray(),
@@ -244,9 +309,11 @@ function App() {
           db.bankTransactions.orderBy("createdAt").reverse().toArray(),
           db.stockPurchases.orderBy("createdAt").reverse().toArray(),
           db.stockBatches.toArray(),
+          db.productVariants.toArray(),
           db.financialAccounts.orderBy("createdAt").toArray(),
           db.financialTransactions.orderBy("createdAt").reverse().toArray(),
-          db.stockTransfers.orderBy("createdAt").reverse().toArray()
+          db.stockTransfers.orderBy("createdAt").reverse().toArray(),
+          db.dailyBalances.orderBy("balanceDate").reverse().toArray()
         ]);
 
       setProducts(p.filter(product => !product.deletedAt));
@@ -258,19 +325,54 @@ function App() {
       setBankTransactions(bank);
       setStockPurchases(purchases);
       setStockBatches(batches);
+      setProductVariants(variants);
       setStockTransfers(transfers);
       setFinancialAccounts(accounts);
       setFinancialTransactions(transactions);
+      setDailyBalances(daily);
+
+      if (syncProblem) setError(syncProblem);
+      else if (silent) setError("");
+
+      console.log("SmartBiz dashboard records loaded:", {
+        products: p.length,
+        sales: s.length,
+        customers: c.length,
+        expenses: ex.length,
+        payments: pay.length,
+        bankTransactions: bank.length,
+        stockPurchases: purchases.length
+      });
     } catch (err) {
-      setError("Could not load records: " + err.message);
+      console.error("SmartBiz loading error:", err);
+      setError("Could not load business records: " + (err?.message || err));
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }
 
+  // KEEP PHONE AND COMPUTER IN STEP: sync when the app is opened, when it
+  // comes back to the screen, when the internet returns, and every minute.
   useEffect(() => {
-    loadData();
-  }, []);
+    if (!session) return undefined;
+
+    const refresh = () => {
+      if (document.visibilityState === "visible" && navigator.onLine) {
+        loadData({ silent: true });
+      }
+    };
+
+    const interval = window.setInterval(refresh, 60000);
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("online", refresh);
+
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("online", refresh);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session]);
 
   // FINANCIAL ACCOUNT SETUP
   async function addFinancialAccount(e) {
@@ -334,6 +436,48 @@ function App() {
     }
   }
 
+  // QUICK CASH ACCOUNT CREATION FROM PAYMENTS
+  async function createCashAccountFromPayments() {
+    setError("");
+    setSuccess("");
+
+    try {
+      const existing = financialAccounts.find(
+        account => account.type === "Cash" &&
+          account.name.trim().toLowerCase() === "cash in hand"
+      );
+
+      if (existing) {
+        setPaymentForm(current => ({
+          ...current,
+          paymentMethod: "Cash",
+          financialAccountId: String(existing.id)
+        }));
+        return;
+      }
+
+      const now = new Date().toISOString();
+
+      const accountId = await db.financialAccounts.add({
+        name: "Cash in Hand",
+        type: "Cash",
+        provider: "",
+        createdAt: now
+      });
+
+      await loadData();
+
+      setPaymentForm(current => ({
+        ...current,
+        paymentMethod: "Cash",
+        financialAccountId: String(accountId)
+      }));
+
+      setSuccess("Cash in Hand account created and selected successfully.");
+    } catch (err) {
+      setError("Could not create Cash in Hand account: " + err.message);
+    }
+  }
   // PRODUCTS
   function updateField(e) {
     setForm({ ...form, [e.target.name]: e.target.value });
@@ -347,10 +491,32 @@ function App() {
 
     const buying = parseFloat(form.buyingPrice);
     const selling = parseFloat(form.sellingPrice);
-    const quantity = parseInt(form.quantity, 10);
 
-    if (!form.name.trim() || isNaN(buying) || buying <= 0 || isNaN(selling) || selling <= 0 || isNaN(quantity) || quantity < 0) {
-      setError("Enter a product name, valid buying price, selling price and stock quantity.");
+    const enteredVariants = variantRows.map(row => ({
+      name: String(row.name || "").trim(),
+      quantity: row.quantity === "" ? NaN : Number(row.quantity)
+    }));
+
+    const hasPartialVariant = enteredVariants.some(row =>
+      (row.name && (!Number.isInteger(row.quantity) || row.quantity < 0)) ||
+      (!row.name && row.quantity !== "" && !Number.isNaN(row.quantity))
+    );
+
+    const variants = enteredVariants.filter(row => row.name);
+    const hasVariants = variants.length > 0;
+
+    const quantity = hasVariants
+      ? variants.reduce((sum, row) => sum + row.quantity, 0)
+      : Number.parseInt(form.quantity, 10);
+
+    if (!form.name.trim() || !Number.isFinite(buying) || buying <= 0 ||
+        !Number.isFinite(selling) || selling <= 0 ||
+        hasPartialVariant ||
+        (hasVariants && variants.some(row =>
+          !Number.isInteger(row.quantity) || row.quantity < 0
+        )) ||
+        (!hasVariants && (!Number.isInteger(quantity) || quantity < 0))) {
+      setError("Enter a product name, valid buying price, selling price, and valid stock quantities for every size.");
       return;
     }
 
@@ -367,7 +533,7 @@ function App() {
         setEditingProductId(null);
         setSuccess("Product details updated. Stock history preserved.");
       } else {
-        await db.transaction("rw", db.products, db.stockBatches, async () => {
+        await db.transaction("rw", db.products, db.stockBatches, db.productVariants, async () => {
           const now = new Date().toISOString();
 
           const productId = await db.products.add({
@@ -377,10 +543,38 @@ function App() {
             buyingPrice: buying,
             sellingPrice: selling,
             quantity,
-            createdAt: now
+            createdAt: now,
+            updatedAt: now
           });
 
-          if (quantity > 0) {
+          if (hasVariants) {
+            for (const variant of variants) {
+              const variantId = await db.productVariants.add({
+                productId,
+                name: variant.name,
+                quantity: variant.quantity,
+                createdAt: now,
+                updatedAt: now
+              });
+
+              if (variant.quantity > 0) {
+                await db.stockBatches.add({
+                  productId,
+                  variantId,
+                  purchaseId: null,
+                  supplierName: "Opening stock",
+                  quantityReceived: variant.quantity,
+                  quantityRemaining: variant.quantity,
+                  unitCost: buying,
+                  purchaseDate: today(),
+                  createdAt: now,
+                  receivedAt: now,
+                  location: "Main Shop",
+                  batchType: "Opening stock"
+                });
+              }
+            }
+          } else if (quantity > 0) {
             await db.stockBatches.add({
               productId,
               purchaseId: null,
@@ -390,13 +584,14 @@ function App() {
               unitCost: buying,
               purchaseDate: today(),
               createdAt: now,
+              receivedAt: "2000-01-01T00:00:00.000Z",
               location: "Main Shop",
               batchType: "Opening stock"
             });
           }
         });
 
-        setSuccess("Product saved successfully.");
+        setSuccess("Product and size-specific opening stock saved successfully.");
       }
 
       setForm({
@@ -404,18 +599,18 @@ function App() {
         category: "",
         sku: "",
         buyingPrice: "",
+        sellingPrice: "",
         quantity: ""
       });
 
+      setVariantRows([{ name: "", quantity: "" }]);
       setShowForm(false);
       await loadData();
-      syncToCloud();
     } catch (err) {
       setError("Could not save product: " + err.message);
     }
   }
-
-  function startEditProduct(product) {
+function startEditProduct(product) {
     setEditingProductId(product.id);
     setForm({
       name: product.name || "",
@@ -557,12 +752,29 @@ function App() {
       .reduce((sum, batch) => sum + Number(batch.quantityRemaining || 0), 0);
   }
 
+  function getVariantStock(variantId, location = null) {
+    return stockBatches
+      .filter(batch =>
+        String(batch.variantId) === String(variantId) &&
+        Number(batch.quantityRemaining || 0) > 0 &&
+        (location === null || normalizeLocation(batch.location || "Main Shop") === normalizeLocation(location))
+      )
+      .reduce((sum, batch) => sum + Number(batch.quantityRemaining || 0), 0);
+  }
+
   // SALES
   const selectedProduct = products.find(
     p => String(p.id) === saleForm.productId
   );
 
   const saleQuantity = Number(saleForm.quantity) || 0;
+  const selectedProductVariants = selectedProduct
+    ? productVariants.filter(v => String(v.productId) === String(selectedProduct.id))
+    : [];
+  const normalizedSaleSize = String(saleForm.productSize || "").trim().toLowerCase();
+  const selectedSaleVariant = selectedProductVariants.find(
+    variant => String(variant.name || "").trim().toLowerCase() === normalizedSaleSize
+  );
 
   const saleTotal = selectedProduct ? Number(saleForm.sellingPrice) * saleQuantity : 0;
 
@@ -576,6 +788,9 @@ function App() {
     const batches = stockBatches
       .filter(b =>
         b.productId === productId &&
+        (selectedProductVariants.length
+          ? selectedSaleVariant && String(b.variantId) === String(selectedSaleVariant.id)
+          : !b.variantId) &&
         normalizeLocation(b.location || "Main Shop") === normalizeLocation(saleForm.location || "Main Shop") &&
         Number(b.quantityRemaining || 0) > 0
       )
@@ -586,6 +801,7 @@ function App() {
 
     let remaining = quantity;
     let cost = 0;
+    let costKnown = true;
 
     for (const batch of batches) {
       if (remaining <= 0) break;
@@ -595,11 +811,21 @@ function App() {
         Number(batch.quantityRemaining || 0)
       );
 
-      cost += taken * Number(batch.unitCost || 0);
+      const unitCost = Number(batch.unitCost);
+      if (!Number.isFinite(unitCost) || unitCost <= 0) {
+        costKnown = false;
+      } else {
+        cost += taken * unitCost;
+      }
+
       remaining -= taken;
     }
 
-    return { cost, available: remaining === 0 };
+    return {
+      cost,
+      available: remaining === 0,
+      costKnown: remaining === 0 && costKnown
+    };
   }
 
   const fifoPreview = selectedProduct
@@ -613,13 +839,19 @@ function App() {
     setError("");
     setSuccess("");
 
-    if (!selectedProduct) return setError("This item is not registered in available stock. Select an item from the suggestions.");
+    if (!selectedProduct) return setError("This item is not registered in available stock. Select a product from the suggestions.");
+    if (!String(saleForm.productSize || "").trim())
+      return setError("Enter the actual size or measurement for this sale.");
+    if (selectedProductVariants.length && !selectedSaleVariant)
+      return setError("This product has registered size-specific stock. Enter one of its exact registered sizes so the correct stock is deducted.");
     if (!Number.isInteger(saleQuantity) || saleQuantity <= 0)
       return setError("Enter a valid quantity.");
     if (!Number.isFinite(Number(saleForm.sellingPrice)) || Number(saleForm.sellingPrice) <= 0)
       return setError("Enter a valid selling price.");
     if (!fifoPreview.available)
       return setError("There is not enough stock in " + (saleForm.location || "Main Shop") + ".");
+    if (!fifoPreview.costKnown)
+      return setError("Sale blocked: stock has no recorded buying cost. Enter its actual buying cost before selling.");
     if (!["Cash Sale", "Credit Sale", "Layaway"].includes(saleForm.saleType))
       return setError("Choose a valid sale type.");
     if (saleForm.saleType !== "Cash Sale" && !saleForm.customerName.trim())
@@ -633,9 +865,9 @@ function App() {
         )
       : null;
 
-    if (amountPaid > 0 && !receivingAccount)
+  if (amountPaid > 0 && saleForm.paymentMethod !== "Cash" && !receivingAccount)
       return setError("Choose the account receiving the customer's payment.");
-    if (receivingAccount && receivingAccount.type !== saleForm.paymentMethod)
+    if (receivingAccount && !(saleForm.paymentMethod === "Cash" ? receivingAccount.type === "Cash" : saleForm.paymentMethod === "MTN Mobile Money" ? receivingAccount.type === "Mobile Money" && String(receivingAccount.provider || "").toLowerCase().includes("mtn") : saleForm.paymentMethod === "Airtel Money" ? receivingAccount.type === "Mobile Money" && String(receivingAccount.provider || "").toLowerCase().includes("airtel") : false))
       return setError("The selected account does not match the payment method.");
 
     try {
@@ -645,7 +877,7 @@ function App() {
       await db.transaction(
         "rw",
         db.products, db.sales, db.customers,
-        db.payments, db.stockBatches,
+        db.payments, db.stockBatches, db.productVariants,
         db.financialAccounts, db.financialTransactions,
         async () => {
           const product = await db.products.get(selectedProduct.id);
@@ -658,6 +890,9 @@ function App() {
 
           const availableBatches = batches
             .filter(b =>
+              (selectedProductVariants.length
+                ? selectedSaleVariant && String(b.variantId) === String(selectedSaleVariant.id)
+                : !b.variantId) &&
               normalizeLocation(b.location || "Main Shop") === normalizeLocation(saleForm.location || "Main Shop") &&
               Number(b.quantityRemaining || 0) > 0
             )
@@ -666,21 +901,39 @@ function App() {
               a.id - b.id
             );
 
-          let remainingToDeduct = saleQuantity;
-          let costOfGoods = 0;
-          const stockAllocations = [];
+          let quantityToPlan = saleQuantity;
+          const fifoPlan = [];
 
+          // Validate every FIFO batch before changing any stock quantity.
           for (const batch of availableBatches) {
-            if (remainingToDeduct <= 0) break;
+            if (quantityToPlan <= 0) break;
 
             const batchQuantity = Number(batch.quantityRemaining || 0);
-            const quantityTaken = Math.min(
-              remainingToDeduct, batchQuantity
-            );
+            const quantityTaken = Math.min(quantityToPlan, batchQuantity);
 
             if (quantityTaken <= 0) continue;
 
-            const unitCost = Number(batch.unitCost || 0);
+            const unitCost = Number(batch.unitCost);
+            if (!Number.isFinite(unitCost) || unitCost <= 0) {
+              throw new Error("Sale blocked: stock batch has no recorded buying cost. Enter its actual buying cost before selling.");
+            }
+
+            fifoPlan.push({ batch, quantityTaken, unitCost });
+            quantityToPlan -= quantityTaken;
+          }
+
+          if (quantityToPlan > 0) {
+            throw new Error("FIFO batches do not contain enough stock.");
+          }
+
+          // Deduct stock only after the complete FIFO plan passes validation.
+          let costOfGoods = 0;
+          const stockAllocations = [];
+
+          for (const allocation of fifoPlan) {
+            const { batch, quantityTaken, unitCost } = allocation;
+            const batchQuantity = Number(batch.quantityRemaining || 0);
+
             costOfGoods += quantityTaken * unitCost;
 
             await db.stockBatches.update(batch.id, {
@@ -692,12 +945,6 @@ function App() {
               quantity: quantityTaken,
               unitCost
             });
-
-            remainingToDeduct -= quantityTaken;
-          }
-
-          if (remainingToDeduct > 0) {
-            throw new Error("FIFO batches do not contain enough stock.");
           }
 
           const customer = await findOrCreateCustomer(
@@ -719,6 +966,8 @@ function App() {
             customerPhone: saleForm.customerPhone.trim(),
             productId: product.id,
             productName: product.name,
+            productSize: String(saleForm.productSize || "").trim(),
+            variantId: selectedSaleVariant?.id || null,
             location: String(saleForm.location || "Main Shop").trim(),
             quantity: saleQuantity,
             buyingPrice: costOfGoods / saleQuantity,
@@ -770,7 +1019,6 @@ function App() {
       setSaleFormOpen(false);
       setSuccess("Sale saved using FIFO costing. Receipt: " + receiptNumber);
       await loadData();
-      syncToCloud();
     } catch (err) {
       setError("Sale failed: " + err.message);
     }
@@ -806,7 +1054,7 @@ function App() {
     if (!receivingAccount)
       return setError("Choose the account receiving this payment.");
 
-    if (receivingAccount.type !== paymentForm.paymentMethod)
+    if (!(paymentForm.paymentMethod === "Cash" ? receivingAccount.type === "Cash" : paymentForm.paymentMethod === "MTN Mobile Money" ? receivingAccount.type === "Mobile Money" && String(receivingAccount.provider || "").toLowerCase().includes("mtn") : paymentForm.paymentMethod === "Airtel Money" ? receivingAccount.type === "Mobile Money" && String(receivingAccount.provider || "").toLowerCase().includes("airtel") : false))
       return setError("The selected account does not match the payment method.");
 
     try {
@@ -912,17 +1160,76 @@ function App() {
       setExpenseForm(emptyExpense);
       setSuccess("Expense recorded.");
       await loadData();
-      syncToCloud();
     } catch (err) {
       setError(err.message);
     }
   }
 
-  async function deleteExpense(id) {
-    if (!window.confirm("Delete this expense?")) return;
-    await deleteWithSync("expenses", id);
-    setSuccess("Expense deleted.");
-    await loadData();
+  function requestDeleteExpense(id) {
+    if (!navigator.onLine || cloudStatus !== "online") {
+      setError("Connect to the internet before deleting an expense.");
+      return;
+    }
+
+    setPendingDeleteExpenseId(id);
+    setDeleteEmail("");
+    setDeletePassword("");
+    setError("");
+    setSuccess("");
+  }
+
+  async function confirmDeleteExpense(event) {
+    event.preventDefault();
+
+    if (pendingDeleteExpenseId === null || deleteBusy) return;
+
+    if (!navigator.onLine || cloudStatus !== "online") {
+      setError("Internet connection is required for owner verification.");
+      return;
+    }
+
+    setDeleteBusy(true);
+    setError("");
+
+    try {
+      const { data: authData, error: authError } =
+        await supabase.auth.signInWithPassword({
+          email: deleteEmail.trim(),
+          password: deletePassword
+        });
+
+      if (authError) {
+        throw new Error("Owner email or password is incorrect.");
+      }
+
+      if (
+        authData.user?.email?.toLowerCase() !== "friendnew@gmail.com"
+      ) {
+        await supabase.auth.signOut();
+        throw new Error("Only the registered business owner can delete expenses.");
+      }
+
+      await deleteWithSync("expenses", pendingDeleteExpenseId);
+
+      setPendingDeleteExpenseId(null);
+      setDeleteEmail("");
+      setDeletePassword("");
+      setSuccess("Expense deleted successfully.");
+      await loadData();
+
+    } catch (err) {
+      setError(err.message || "Could not delete expense.");
+    } finally {
+      setDeleteBusy(false);
+    }
+  }
+
+  function cancelDeleteExpense() {
+    if (deleteBusy) return;
+
+    setPendingDeleteExpenseId(null);
+    setDeleteEmail("");
+    setDeletePassword("");
   }
 
   // BANKING
@@ -1043,6 +1350,7 @@ function App() {
         updated.productId = matchedProduct ? String(matchedProduct.id) : "";
         if (matchedProduct) {
           updated.buyingPrice = String(matchedProduct.buyingPrice || "");
+          updated.sellingPrice = String(matchedProduct.sellingPrice || "");
           
         } else if (item.productId) {
           updated.buyingPrice = "";
@@ -1056,7 +1364,7 @@ function App() {
 
   function addPurchaseItem() {
     setPurchaseItems(items => [...items, {
-      productId: "", productName: "", quantity: "", buyingPrice: "", 
+      productId: "", productName: "", quantity: "", buyingPrice: "", sellingPrice: ""
     }]);
   }
 
@@ -1086,6 +1394,8 @@ function App() {
         return setError("Enter a valid whole-number quantity for item " + (i + 1) + ".");
       if (!Number.isFinite(Number(item.buyingPrice)) || Number(item.buyingPrice) <= 0)
         return setError("Enter a valid buying price for item " + (i + 1) + ".");
+      if (!Number.isFinite(Number(item.sellingPrice)) || Number(item.sellingPrice) <= 0)
+        return setError("Enter a valid selling price for item " + (i + 1) + ".");
       
     }
 
@@ -1095,7 +1405,7 @@ function App() {
 
     if (purchaseForm.paymentMethod !== "Credit" && purchaseForm.paymentMethod !== "Cash" && !payingAccount)
       return setError("Choose the account paying for this stock.");
-    if (payingAccount && payingAccount.type !== purchaseForm.paymentMethod)
+    if (payingAccount && !(purchaseForm.paymentMethod === "Cash" ? payingAccount.type === "Cash" : purchaseForm.paymentMethod === "MTN Mobile Money" ? payingAccount.type === "Mobile Money" && String(payingAccount.provider || "").toLowerCase().includes("mtn") : purchaseForm.paymentMethod === "Airtel Money" ? payingAccount.type === "Mobile Money" && String(payingAccount.provider || "").toLowerCase().includes("airtel") : false))
       return setError("The selected account does not match the payment method.");
 
     try {
@@ -1123,6 +1433,7 @@ function App() {
 
             const quantity = Number(item.quantity);
             const buyingPrice = Number(item.buyingPrice);
+            const sellingPrice = Number(item.sellingPrice);
             
 
             if (!product) {
@@ -1131,7 +1442,7 @@ function App() {
                 category: "",
                 sku: "",
                 buyingPrice,
-                sellingPrice,
+                sellingPrice: Number(item.sellingPrice),
                 quantity: 0,
                 createdAt: now
               });
@@ -1166,6 +1477,7 @@ function App() {
               unitCost: buyingPrice,
               purchaseDate: purchaseForm.purchaseDate,
               createdAt: now,
+              receivedAt: now,
               location: String(purchaseForm.location || "Main Shop").trim(),
               batchType: "Stock purchase"
             });
@@ -1194,7 +1506,7 @@ function App() {
 
       setPurchaseForm(emptyPurchase);
       setPurchaseItems([{
-        productId: "", productName: "", quantity: "", buyingPrice: "", 
+        productId: "", productName: "", quantity: "", buyingPrice: "", sellingPrice: ""
       }]);
       setSuccess("All stock items saved successfully. Each item has its own FIFO batch and purchase record.");
       await loadData();
@@ -1290,6 +1602,7 @@ function App() {
               unitCost: Number(batch.unitCost || 0),
               purchaseDate: batch.purchaseDate || transferForm.transferDate,
               createdAt: now,
+              receivedAt: batch.receivedAt || batch.createdAt || now,
               batchType: "Stock transfer",
               location: toLocation,
               transferId
@@ -1325,6 +1638,114 @@ function App() {
       await loadData();
     } catch (err) {
       setError(err.message);
+    }
+  }
+
+  // DAILY CASHBOOK: sales, expenses, manual bank movements and carried-forward cash.
+  function shiftDate(dateText, days) {
+    const date = new Date(String(dateText) + "T12:00:00");
+    date.setDate(date.getDate() + days);
+    return [
+      date.getFullYear(),
+      String(date.getMonth() + 1).padStart(2, "0"),
+      String(date.getDate()).padStart(2, "0")
+    ].join("-");
+  }
+
+  const savedDailyBalance = dailyBalances.find(
+    item => item.balanceDate === dailyBalanceDate
+  );
+
+  const previousDayBalance = dailyBalances.find(
+    item => item.balanceDate === shiftDate(dailyBalanceDate, -1)
+  );
+
+  const dailyOpeningCash = Number(dailyOpeningCashInput || 0);
+  const dailySalesRows = sales.filter(
+    sale => String(sale.createdAt || "").slice(0, 10) === dailyBalanceDate
+  );
+  const dailyPaymentRows = payments.filter(
+    payment => String(payment.createdAt || "").slice(0, 10) === dailyBalanceDate
+  );
+  const dailyExpenseRows = expenses.filter(
+    expense => String(expense.expenseDate || expense.date || expense.createdAt || "").slice(0, 10) === dailyBalanceDate
+  );
+  const dailyBankRows = bankTransactions.filter(
+    transaction => String(transaction.transactionDate || transaction.createdAt || "").slice(0, 10) === dailyBalanceDate
+  );
+
+  const dailySalesValue = dailySalesRows.reduce(
+    (sum, sale) => sum + Number(sale.total || 0), 0
+  );
+  const dailyGrossProfit = dailySalesRows.reduce(
+    (sum, sale) => sum + Number(sale.grossProfit || 0), 0
+  );
+  const dailyMoneyReceived = dailyPaymentRows.reduce(
+    (sum, payment) => sum + Number(payment.amount || 0), 0
+  );
+  const dailyCashReceived = dailyPaymentRows
+    .filter(payment => String(payment.paymentMethod || "").toLowerCase() === "cash")
+    .reduce((sum, payment) => sum + Number(payment.amount || 0), 0);
+  const dailyExpenseTotal = dailyExpenseRows.reduce(
+    (sum, expense) => sum + Number(expense.amount || 0), 0
+  );
+  const dailyCashExpenses = dailyExpenseRows
+    .filter(expense => String(expense.paymentMethod || "Cash").toLowerCase() === "cash")
+    .reduce((sum, expense) => sum + Number(expense.amount || 0), 0);
+  const dailyDeposits = dailyBankRows
+    .filter(transaction => transaction.transactionType === "Deposit")
+    .reduce((sum, transaction) => sum + Number(transaction.amount || 0), 0);
+  const dailyWithdrawals = dailyBankRows
+    .filter(transaction => transaction.transactionType === "Withdrawal")
+    .reduce((sum, transaction) => sum + Number(transaction.amount || 0), 0);
+  const dailyNetProfit = dailyGrossProfit - dailyExpenseTotal;
+  const dailyClosingCash = dailyOpeningCash + dailyCashReceived -
+    dailyCashExpenses - dailyDeposits + dailyWithdrawals;
+
+  useEffect(() => {
+    if (savedDailyBalance) {
+      setDailyOpeningCashInput(String(Number(savedDailyBalance.openingCash || 0)));
+    } else {
+      setDailyOpeningCashInput(String(Number(previousDayBalance?.closingCash || 0)));
+    }
+  }, [dailyBalanceDate, dailyBalances]);
+
+  async function saveDailyCashbook() {
+    const openingCash = Number(dailyOpeningCashInput);
+    if (!Number.isFinite(openingCash) || openingCash < 0) {
+      setError("Enter a valid opening cash amount.");
+      return;
+    }
+
+    try {
+      const existing = await db.dailyBalances.where("balanceDate").equals(dailyBalanceDate).first();
+      const now = new Date().toISOString();
+      const record = {
+        ...(existing || {}),
+        balanceDate: dailyBalanceDate,
+        openingCash,
+        salesValue: dailySalesValue,
+        moneyReceived: dailyMoneyReceived,
+        cashReceived: dailyCashReceived,
+        expenses: dailyExpenseTotal,
+        cashExpenses: dailyCashExpenses,
+        deposits: dailyDeposits,
+        withdrawals: dailyWithdrawals,
+        grossProfit: dailyGrossProfit,
+        netProfit: dailyNetProfit,
+        closingCash: dailyClosingCash,
+        status: "saved",
+        updatedAt: now,
+        createdAt: existing?.createdAt || now
+      };
+
+      if (existing) await db.dailyBalances.update(existing.id, record);
+      else await db.dailyBalances.add(record);
+
+      setSuccess("Daily cashbook saved. Closing cash is ready to carry forward.");
+      await loadData({ silent: true });
+    } catch (err) {
+      setError("Could not save daily cashbook: " + (err?.message || err));
     }
   }
 
@@ -1487,6 +1908,7 @@ function App() {
   ).sort((a, b) => b.quantity - a.quantity);
   function navigate(page) {
     setActivePage(page);
+    if (page === "Sales") setSaleFormOpen(true);
     setError("");
     setSuccess("");
     setSelectedReceipt(null);
@@ -1499,6 +1921,14 @@ function App() {
   const selectedReceiptPayments = selectedReceipt
     ? payments.filter(p => p.saleId === selectedReceipt.id)
     : [];
+
+  // Stock age is measured from the time stock was received, not the purchase date.
+  // Transfers preserve receivedAt, so moving stock does not make old stock new again.
+  function getStockAgeStatus(batch) {
+    const received = Date.parse(batch.receivedAt || batch.createdAt || batch.purchaseDate || "");
+    if (!Number.isFinite(received) || received <= 0) return "Old Stock";
+    return Date.now() - received < 24 * 60 * 60 * 1000 ? "New Stock" : "Old Stock";
+  }
 
   // Value only the quantity recorded as currently available for this product.
   function getProductStockValue(productId) {
@@ -1530,11 +1960,15 @@ function App() {
 
     return value;
   }
+  if (!authChecked) {
+    return <div className="welcome-screen"><p>Checking sign-in…</p></div>;
+  }
+
   if (!hasEntered) {
     return (
       <div className="welcome-screen">
         <div className="welcome-content">
-          <div className="welcome-logo"><span>SB</span></div>
+          <div className="welcome-logo"><img src="/favicon.svg" alt="SmartBiz logo" /></div>
           <p className="welcome-label">YOUR BUSINESS PARTNER</p>
           <h1>SmartBiz Manager</h1>
           <h2>Manage your business smarter.</h2>
@@ -1562,10 +1996,48 @@ function App() {
     );
   }
 
+  if (!session) {
+    return (
+      <div className="welcome-screen">
+        <div className="welcome-content">
+          <h1>SmartBiz Manager</h1>
+          <h2>Sign in to your business</h2>
+          <p className="welcome-description">
+            Use the same email and password as your computer.
+          </p>
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setAuthBusy(true);
+              setError("");
+              const { error } = await supabase.auth.signInWithPassword({
+                email: authEmail.trim(),
+                password: authPassword,
+              });
+              setAuthBusy(false);
+              if (error) setError("Sign-in failed: " + error.message);
+            }}
+            style={{ display: "grid", gap: "12px", maxWidth: 360, margin: "0 auto" }}
+          >
+            <input type="email" placeholder="Email" required
+              value={authEmail} onChange={e => setAuthEmail(e.target.value)} />
+            <input type="password" placeholder="Password" required
+              value={authPassword} onChange={e => setAuthPassword(e.target.value)} />
+            <button className="welcome-start-button" disabled={authBusy}>
+              {authBusy ? "Signing in…" : "Sign In →"}
+            </button>
+            {error && <p className="error-message">{error}</p>}
+          </form>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="app">
       <aside className="sidebar">
         <div className="brand">
+          <img src="/favicon.svg" alt="SmartBiz logo" />
           <h2>SmartBiz</h2>
           <p className="subtitle">Business Manager</p>
         </div>
@@ -1721,10 +2193,33 @@ function App() {
                     <label>Category<input name="category" value={form.category} onChange={updateField} /></label>
                     <label>Product code<input name="sku" value={form.sku} onChange={updateField} /></label>
                     <label>Buying price (UGX) *<input type="number" min="1" name="buyingPrice" value={form.buyingPrice} onChange={updateField} required /></label>
-                    <label>Quantity *<input type="number" min="0" step="1" name="quantity" value={form.quantity} onChange={updateField} required /></label>
+                  <label>Selling price (UGX) *<input type="number" min="1" name="sellingPrice" value={form.sellingPrice} onChange={updateField} required /></label>
+                    {!variantRows.some(row => String(row.name || "").trim()) && (
+                      <label>Opening stock quantity *<input type="number" min="0" step="1" name="quantity" value={form.quantity} onChange={updateField} required /></label>
+                    )}
                   </div>
 
-                  <div className="form-actions">
+                  {editingProductId === null && (
+  <div className="variant-section">
+    <h4>Product sizes / measurements</h4>
+    <p className="muted">Add every size customers can choose. Stock is recorded separately for each size.</p>
+    {variantRows.map((row, index) => (
+      <div className="form-grid" key={index}>
+        <label>Size or measurement
+          <input value={row.name} placeholder="e.g. 4x6" onChange={e => setVariantRows(rows => rows.map((item, i) => i === index ? { ...item, name: e.target.value } : item))} />
+        </label>
+        <label>Opening stock quantity
+          <input type="number" min="0" step="1" value={row.quantity} onChange={e => setVariantRows(rows => rows.map((item, i) => i === index ? { ...item, quantity: e.target.value } : item))} />
+        </label>
+        {variantRows.length > 1 && (
+          <button type="button" className="secondary-button" onClick={() => setVariantRows(rows => rows.filter((_, i) => i !== index))}>Remove size</button>
+        )}
+      </div>
+    ))}
+    <button type="button" className="secondary-button" onClick={() => setVariantRows(rows => [...rows, { name: "", quantity: "" }])}>+ Add another size</button>
+  </div>
+)}
+<div className="form-actions">
                     <button type="button" className="secondary-button" onClick={() => setShowForm(false)}>Cancel</button>
                     <button className="primary-button">{editingProductId !== null ? "Update Product" : "Save Product"}</button>
                   </div>
@@ -1742,6 +2237,7 @@ function App() {
                     <thead>
                       <tr>
                         <th>Product</th>
+                        <th>Sizes / measurements</th>
                         <th>Buying price</th>
                         <th>Quantity</th>
                         <th>Action</th>
@@ -1751,6 +2247,15 @@ function App() {
                       {products.map(p => (
                         <tr key={p.id}>
                           <td><strong>{p.name}</strong><small>{p.category}</small></td>
+                          <td>
+                            {productVariants.filter(v => String(v.productId) === String(p.id)).length > 0
+                              ? productVariants.filter(v => String(v.productId) === String(p.id)).map(v => (
+                                  <span key={v.id} style={{ display: "inline-flex", gap: 6, alignItems: "center", margin: "2px 6px 2px 0", padding: "5px 9px", borderRadius: 16, background: "#eef2ff", color: "#243b83", fontSize: 12, fontWeight: 600 }}>
+                                    {v.name} <span style={{ color: "#475569", fontWeight: 500 }}>({getVariantStock(v.id)} in stock)</span>
+                                  </span>
+                                ))
+                              : <span className="muted">No sizes configured</span>}
+                          </td>
                           <td>{money(p.buyingPrice)}</td>
                           <td>{p.quantity}</td>
                           <td>
@@ -1778,453 +2283,229 @@ function App() {
               <p className="muted">Cash sales, credit sales and layaway transactions.</p>
 
               {saleFormOpen ? (
-              <form className="product-form" onSubmit={recordSale}>
-                <h3>New Sales Transaction</h3>
+                <form className="product-form" onSubmit={recordSale}>
+                  <h3>New Sales Transaction</h3>
 
-                <div className="form-grid">
-                  <label>Shop serving this customer *
-                    <select
-                      value={saleForm.location || "Main Shop"}
-                      onChange={e => setSaleForm({ ...saleForm, location: e.target.value, productId: "" })}
-                      required
-                    >
-                      {shopLocations.map(location => <option key={location} value={location}>{location}</option>)}
-                    </select>
-                  </label>
+                  <div className="form-grid">
+                    <label>Shop serving this customer *
+                      <select
+                        value={saleForm.location || "Main Shop"}
+                        onChange={e => {
+                          setSaleForm({ ...saleForm, location: e.target.value, productId: "", productSize: "" });
+                          setSaleProductSearch("");
+                        }}
+                        required
+                      >
+                        {shopLocations.map(location => <option key={location} value={location}>{location}</option>)}
+                      </select>
+                    </label>
 
-                  <label>Items *
-                    <select value={saleForm.productId} onChange={e => {
-                      const selectedId = e.target.value;
-                      const match = products.find(p => String(p.id) === selectedId);
-                      
-                      setSaleForm({
-                        ...saleForm,
-                        productId: selectedId,
-                        sellingPrice: match && match.sellingPrice ? String(match.sellingPrice) : ""
-                      });
-                      setError("");
-                    }} required>
-                      <option value="">Search and select an item from available stock...</option>
-                      {products.filter(p => getShopStock(p.id, saleForm.location || "Main Shop") > 0).map(p => (
-                        <option key={p.id} value={String(p.id)}>
-                          {p.name}{p.sku ? " (" + p.sku + ")" : ""} — {saleForm.location || "Main Shop"} stock: {getShopStock(p.id, saleForm.location || "Main Shop")}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label>Quantity *
-                    <input type="number" min="1" step="1" value={saleForm.quantity} onChange={e => setSaleForm({ ...saleForm, quantity: e.target.value })} required />
-                  </label>
+                    <label>Product *
+                      <input
+                        list="smartbiz-sale-products"
+                        value={saleProductSearch}
+                        placeholder="Search and select a product..."
+                        autoComplete="off"
+                        onChange={e => {
+                          const searchValue = e.target.value;
+                          const match = products.find(p =>
+                            getShopStock(p.id, saleForm.location || "Main Shop") > 0 &&
+                            `${p.name}${p.sku ? " (" + p.sku + ")" : ""}`.trim().toLowerCase() === searchValue.trim().toLowerCase()
+                          );
+                          setSaleProductSearch(searchValue);
+                          setSaleForm(current => ({
+                            ...current,
+                            productId: match ? String(match.id) : "",
+                            productSize: "",
+                            sellingPrice: match?.sellingPrice ? String(match.sellingPrice) : current.sellingPrice
+                          }));
+                          setError("");
+                        }}
+                        required
+                      />
+                      <datalist id="smartbiz-sale-products">
+                        {products.filter(p => getShopStock(p.id, saleForm.location || "Main Shop") > 0).map(p => (
+                          <option key={p.id} value={`${p.name}${p.sku ? " (" + p.sku + ")" : ""}`} />
+                        ))}
+                      </datalist>
+                    </label>
 
-                  <label>Selling price (UGX) *
-                    <input type="number" min="1" step="1" value={saleForm.sellingPrice} onChange={e => setSaleForm({ ...saleForm, sellingPrice: e.target.value })} required />
-                  </label>
-
-                  <label>Customer name (Optional)
-                    <input value={saleForm.customerName} onChange={e => setSaleForm({ ...saleForm, customerName: e.target.value })} />
-                  </label>
-
-                  <label>Customer phone (Optional)
-                    <input value={saleForm.customerPhone} onChange={e => setSaleForm({ ...saleForm, customerPhone: e.target.value })} />
-                  </label>
-
-                  
-
-                  <label>Sale type *
-                    <select
-                      value={saleForm.saleType}
-                      onChange={e => setSaleForm({
-                        ...saleForm,
-                        saleType: e.target.value,
-                        amountPaid: e.target.value === "Cash Sale" ? "" : saleForm.amountPaid,
-                        financialAccountId: ""
-                      })}
-                      required
-                    >
-                      <option value="Cash Sale">Cash Sale — paid in full</option>
-                      <option value="Credit Sale">Credit Sale — take goods now, pay in installments</option>
-                      <option value="Layaway">Layaway — reserve goods until fully paid</option>
-                    </select>
-                  </label>
-
-                  {saleForm.saleType !== "Cash Sale" && (
-                    <>
-                      <label>Initial amount paid (UGX)
-                        <input
-                          type="number"
-                          min="0"
-                          step="1"
-                          max={saleTotal || undefined}
-                          value={saleForm.amountPaid}
-                          onChange={e => setSaleForm({ ...saleForm, amountPaid: e.target.value })}
-                        />
-                      </label>
-                      <label>Payment due date
-                        <input
-                          type="date"
-                          value={saleForm.dueDate}
-                          onChange={e => setSaleForm({ ...saleForm, dueDate: e.target.value })}
-                        />
-                      </label>
-                    </>
-                  )}
-
-                  {amountPaid > 0 && (
-                    <>
-                      <label>Payment method *
+                    <label>Size / Measurement {selectedProductVariants.length > 0 ? "*" : "(optional)"}
+                      {selectedProductVariants.length > 0 ? (
                         <select
-                          value={saleForm.paymentMethod}
-                          onChange={e => setSaleForm({
-                            ...saleForm,
-                            paymentMethod: e.target.value,
-                            financialAccountId: ""
+                          value={saleForm.productSize}
+                          onChange={e => setSaleForm(current => ({ ...current, productSize: e.target.value }))}
+                          required
+                        >
+                          <option value="">Choose product size</option>
+                          {selectedProductVariants.map(variant => {
+                            const available = getVariantStock(variant.id, saleForm.location || "Main Shop");
+                            return (
+                              <option key={variant.id} value={variant.name} disabled={available <= 0}>
+                                {variant.name} — {available} available
+                              </option>
+                            );
                           })}
-                          required
-                        >
-                          <option>Cash</option>
-                          <option>Bank</option>
-                          <option>Mobile Money</option>
-                          <option>Other</option>
                         </select>
-                      </label>
-                      <label>Receive payment into account *
-                        <select
-                          value={saleForm.financialAccountId}
-                          onChange={e => setSaleForm({ ...saleForm, financialAccountId: e.target.value })}
-                          required
-                        >
-                          <option value="">Choose receiving account</option>
-                          {financialAccounts
-                            .filter(account => account.type === saleForm.paymentMethod)
-                            .map(account => (
+                      ) : (
+                        <input
+                          type="text"
+                          value={saleForm.productSize}
+                          onChange={e => setSaleForm(current => ({ ...current, productSize: e.target.value }))}
+                          placeholder="e.g. 4x6, 5x6, 6x6"
+                          autoComplete="off"
+                        />
+                      )}
+                      {selectedProductVariants.length > 0 && (
+                        <small className="muted">Choose the exact size. Only stock for that size will be deducted.</small>
+                      )}
+                    </label>
+
+                    <label>Quantity *
+                      <input type="number" min="1" step="1" value={saleForm.quantity}
+                        onChange={e => setSaleForm({ ...saleForm, quantity: e.target.value })} required />
+                    </label>
+
+                    <label>Unit selling price (UGX)
+                      <input type="number" min="1" step="1" value={saleForm.sellingPrice} readOnly required />
+                      <small className="muted">Automatically loaded from the selected product.</small>
+                    </label>
+
+                    <label>Customer name
+                      <input value={saleForm.customerName}
+                        onChange={e => setSaleForm({ ...saleForm, customerName: e.target.value })} />
+                    </label>
+
+                    <label>Customer phone
+                      <input value={saleForm.customerPhone}
+                        onChange={e => setSaleForm({ ...saleForm, customerPhone: e.target.value })} />
+                    </label>
+
+                    <label>Sale type *
+                      <select value={saleForm.saleType}
+                        onChange={e => setSaleForm({
+                          ...saleForm,
+                          saleType: e.target.value,
+                          amountPaid: e.target.value === "Cash Sale" ? "" : saleForm.amountPaid,
+                          financialAccountId: ""
+                        })} required>
+                        <option value="Cash Sale">Cash Sale — paid in full</option>
+                        <option value="Credit Sale">Credit Sale — pay later</option>
+                        <option value="Layaway">Layaway — reserve until fully paid</option>
+                      </select>
+                    </label>
+
+                    {saleForm.saleType !== "Cash Sale" && (
+                      <>
+                        <label>Initial amount paid (UGX)
+                          <input type="number" min="0" step="1" max={saleTotal || undefined}
+                            value={saleForm.amountPaid}
+                            onChange={e => setSaleForm({ ...saleForm, amountPaid: e.target.value })} />
+                        </label>
+                        <label>Payment due date
+                          <input type="date" value={saleForm.dueDate}
+                            onChange={e => setSaleForm({ ...saleForm, dueDate: e.target.value })} />
+                        </label>
+                      </>
+                    )}
+
+                    {amountPaid > 0 && (
+                      <>
+                        <label>Payment method *
+                          <select value={saleForm.paymentMethod}
+                            onChange={e => setSaleForm({ ...saleForm, paymentMethod: e.target.value, financialAccountId: "" })} required>
+                            <option>Cash</option>
+                            <option>MTN Mobile Money</option>
+                            <option>Airtel Money</option>
+                          </select>
+                        </label>
+                        <label>Receive payment into account {saleForm.paymentMethod !== "Cash" ? "*" : ""}
+                          <select value={saleForm.financialAccountId}
+                            onChange={e => setSaleForm({ ...saleForm, financialAccountId: e.target.value })}
+                            required={saleForm.paymentMethod !== "Cash"}>
+                            <option value="">Choose receiving account</option>
+                            {financialAccounts.filter(account =>
+                              saleForm.paymentMethod === "Cash"
+                                ? account.type === "Cash"
+                                : saleForm.paymentMethod === "MTN Mobile Money"
+                                  ? account.type === "Mobile Money" && String(account.provider || "").toLowerCase().includes("mtn")
+                                  : account.type === "Mobile Money" && String(account.provider || "").toLowerCase().includes("airtel")
+                            ).map(account => (
                               <option key={account.id} value={account.id}>{account.name}</option>
                             ))}
-                        </select>
-                      </label>
-                    </>
-                  )}
-                </div>
-
-                <div className="welcome-card">
-                  <h3>Transaction information</h3>
-                  {saleForm.saleType === "Cash Sale" && <p>The customer pays in full and takes the product.</p>}
-                  {saleForm.saleType === "Credit Sale" && <p>The customer takes the product immediately. The unpaid amount becomes a debt.</p>}
-                  {saleForm.saleType === "Layaway" && <p>The product is reserved until full payment.</p>}
-                </div>
-
-                <div className="sale-summary">
-                  <div><span>Selling price</span><strong>{money(saleForm.sellingPrice)}</strong></div>
-                  <div><span>Total sale</span><strong>{money(saleTotal)}</strong></div>
-                  <div><span>FIFO stock cost</span><strong>{money(fifoPreview.cost)}</strong></div>
-                  <div><span>Expected gross profit</span><strong className={saleProfit >= 0 ? "profit" : "debt"}>{money(saleProfit)}</strong></div>
-                  <div><span>Amount paid</span><strong>{money(amountPaid)}</strong></div>
-                  <div><span>Customer balance</span><strong className="debt">{money(remainingBalance)}</strong></div>
-                </div>
-
-                {selectedProduct && !fifoPreview.available && (
-                  <div className="error-message">
-                    FIFO batches do not contain enough stock for this sale.
+                          </select>
+                        </label>
+                      </>
+                    )}
                   </div>
-                )}
 
-                <div className="form-actions">
-                  <button className="primary-button" disabled={!!selectedProduct && !fifoPreview.available}>
-                    <ShoppingCart size={18} /> Save Transaction
-                  </button>
-                </div>
-              </form>
+                  <div className="sale-summary">
+                    <div><span>Quantity × unit price</span><strong>{saleQuantity} × {money(Number(saleForm.sellingPrice) || 0)}</strong></div>
+                    <div><span>Total sale (calculated)</span><strong>{money(saleTotal)}</strong></div>
+                    <div><span>FIFO stock cost</span><strong>{money(fifoPreview.cost)}</strong></div>
+                    <div><span>Expected gross profit</span><strong>{money(saleProfit)}</strong></div>
+                    <div><span>Amount paid</span><strong>{money(amountPaid)}</strong></div>
+                    <div><span>Customer balance</span><strong>{money(remainingBalance)}</strong></div>
+                  </div>
+
+                  {selectedProduct && !fifoPreview.available && (
+                    <p className="error-message">There is not enough stock in the selected shop for this sale.</p>
+                  )}
+
+                  <div className="form-actions">
+                    <button type="button" className="secondary-button"
+                      onClick={() => { setSaleForm(emptySale); setSaleProductSearch(""); setError(""); }}>
+                      Clear Form
+                    </button>
+                    <button className="primary-button" disabled={!selectedProduct || !fifoPreview.available}>
+                      <ShoppingCart size={18} /> Save Transaction
+                    </button>
+                  </div>
+                </form>
               ) : (
                 <div className="welcome-card">
                   <h3>Sale recorded successfully</h3>
-                  <p>Your previous transaction has been saved. Start a fresh form for the next customer.</p>
-                  <button type="button" className="primary-button" onClick={() => { setSaleForm(emptySale); setSaleFormOpen(true); setError(""); setSuccess(""); }}>
+                  <p>Your transaction has been saved. Start a fresh form for the next customer.</p>
+                  <button type="button" className="primary-button"
+                    onClick={() => { setSaleForm(emptySale); setSaleProductSearch(""); setSaleFormOpen(true); setError(""); setSuccess(""); }}>
                     <Plus size={18} /> New Sale
                   </button>
                 </div>
               )}
 
-
-            </>
-          )}
-
-          {/* CUSTOMERS */}
-          {activePage === "Customers" && (
-            <>
-              <h2>Customer Accounts</h2>
-              <p className="muted">Customer records and outstanding balances.</p>
-
-              <div className="table-card">
-                <div className="table-scroll">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Customer</th><th>Phone</th><th>Transactions</th>
-                        <th>Total purchases</th><th>Amount paid</th><th>Outstanding debt</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {customers.map(c => {
-                        const records = sales.filter(s => s.customerId === c.id);
-                        return (
-                          <tr key={c.id}>
-                            <td>{c.name}</td>
-                            <td>{c.phone || "—"}</td>
-                            <td>{records.length}</td>
-                            <td>{money(records.reduce((a, s) => a + Number(s.total || 0), 0))}</td>
-                            <td>{money(records.reduce((a, s) => a + Number(s.amountPaid || 0), 0))}</td>
-                            <td className="debt">{money(records.reduce((a, s) => a + Number(s.balance || 0), 0))}</td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                  {customers.length === 0 && <p>No customer accounts yet.</p>}
-                </div>
-              </div>
-            </>
-          )}
-
-          {/* CREDITORS */}
-          {activePage === "Creditors" && (
-            <>
-              <h2>Creditors / Customers Who Owe the Business</h2>
-              <p className="muted">
-                Customers who received products on credit and still have an unpaid balance.
-                Stock is deducted when the credit sale is recorded.
-              </p>
-
               <div className="cards">
-                <div className="card">
-                  <p>Total credit outstanding</p>
-                  <h2 className="debt">{money(totalCredit)}</h2>
-                </div>
-                <div className="card">
-                  <p>Customers with outstanding credit</p>
-                  <h2>{new Set(sales
-                    .filter(s => s.saleType === "Credit Sale" && Number(s.balance || 0) > 0)
-                    .map(s => s.customerId)).size}</h2>
-                </div>
-                <div className="card">
-                  <p>Total received on credit sales</p>
-                  <h2 className="profit">{money(sales
-                    .filter(s => s.saleType === "Credit Sale")
-                    .reduce((sum, s) => sum + Number(s.amountPaid || 0), 0))}</h2>
-                </div>
+                <div className="card"><p>Recorded transactions</p><h2>{sales.length}</h2></div>
+                <div className="card"><p>Total sales revenue</p><h2>{money(totalSales)}</h2></div>
+                <div className="card"><p>Gross profit</p><h2 className="profit">{money(totalProfit)}</h2></div>
+                <div className="card"><p>Customer balances</p><h2 className="debt">{money(totalOutstanding)}</h2></div>
               </div>
 
               <div className="table-card">
-                <h3>Outstanding Creditors</h3>
+                <h3>Sales History</h3>
                 <div className="table-scroll">
                   <table>
                     <thead>
-                      <tr>
-                        <th>Customer</th><th>Phone</th><th>Product</th><th>Receipt</th>
-                        <th>Total price</th><th>Paid</th><th>Amount owed</th><th>Due date</th><th>Action</th>
-                      </tr>
+                      <tr><th>Date</th><th>Receipt</th><th>Product</th><th>Size / Measurement</th><th>Customer</th><th>Shop</th><th>Qty</th><th>Unit price</th><th>Total</th><th>Paid</th><th>Balance</th></tr>
                     </thead>
                     <tbody>
-                      {sales
-                        .filter(s => s.saleType === "Credit Sale" && Number(s.balance || 0) > 0)
-                        .map(s => {
-                          const customer = customers.find(c => c.id === s.customerId);
-                          return (
-                            <tr key={s.id}>
-                              <td>{s.customerName || customer?.name || "Customer"}</td>
-                              <td>{s.customerPhone || customer?.phone || "—"}</td>
-                              <td>{s.productName} × {s.quantity}</td>
-                              <td>{s.receiptNumber}</td>
-                              <td>{money(s.total)}</td>
-                              <td>{money(s.amountPaid)}</td>
-                              <td className="debt">{money(s.balance)}</td>
-                              <td>{s.dueDate || "—"}</td>
-                              <td>
-                                <button
-                                  type="button"
-                                  className="primary-button"
-                                  onClick={() => {
-                                    setPaymentForm({
-                                      saleId: String(s.id),
-                                      amount: "",
-                                      paymentMethod: "Cash",
-                                      financialAccountId: ""
-                                    });
-                                    navigate("Payments");
-                                  }}
-                                >
-                                  <CreditCard size={16} /> Receive payment
-                                </button>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                    </tbody>
-                  </table>
-                  {sales.filter(s => s.saleType === "Credit Sale" && Number(s.balance || 0) > 0).length === 0 && (
-                    <p>No customers currently owe money on credit sales.</p>
-                  )}
-                </div>
-              </div>
-
-              <div className="table-card">
-                <h3>Credit Sale History</h3>
-                <div className="table-scroll">
-                  <table>
-                    <thead>
-                      <tr><th>Customer</th><th>Product</th><th>Receipt</th><th>Total</th><th>Paid</th><th>Balance</th><th>Status</th></tr>
-                    </thead>
-                    <tbody>
-                      {sales.filter(s => s.saleType === "Credit Sale").map(s => (
-                        <tr key={s.id}>
-                          <td>{s.customerName}</td>
-                          <td>{s.productName} × {s.quantity}</td>
-                          <td>{s.receiptNumber}</td>
-                          <td>{money(s.total)}</td>
-                          <td>{money(s.amountPaid)}</td>
-                          <td className={Number(s.balance || 0) > 0 ? "debt" : "profit"}>{money(s.balance)}</td>
-                          <td>{s.paymentStatus || (Number(s.balance || 0) <= 0 ? "Paid" : "Partially Paid")}</td>
+                      {sales.map(sale => (
+                        <tr key={sale.id}>
+                          <td>{String(sale.createdAt || "").slice(0, 10)}</td>
+                          <td>{sale.receiptNumber || "—"}</td>
+                          <td>{sale.productName || "—"}</td>
+                          <td>{sale.productSize || "—"}</td>
+                          <td>{sale.customerName || "Walk-in customer"}</td>
+                          <td>{sale.location || "Main Shop"}</td>
+                          <td>{sale.quantity}</td>
+                          <td>{money(sale.sellingPrice)}</td>
+                          <td>{money(sale.total)}</td>
+                          <td>{money(sale.amountPaid)}</td>
+                          <td>{money(sale.balance)}</td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
-                  {sales.filter(s => s.saleType === "Credit Sale").length === 0 && <p>No credit sales recorded yet.</p>}
-                </div>
-              </div>
-            </>
-          )}
-
-          {/* PAYMENTS */}
-          {activePage === "Payments" && (
-            <>
-              <h2>Customer Payments</h2>
-              <p className="muted">Receive installments and manage customer balances.</p>
-
-              <div className="cards">
-                <div className="card"><p>Total outstanding</p><h2 className="debt">{money(totalOutstanding)}</h2></div>
-                <div className="card"><p>Credit balances</p><h2>{money(totalCredit)}</h2></div>
-                <div className="card"><p>Layaway balances</p><h2>{money(totalLayaway)}</h2></div>
-              </div>
-
-              <form className="product-form" onSubmit={recordPayment}>
-                <h3>Record Customer Installment</h3>
-
-                <div className="form-grid">
-                  <label>Select transaction *
-                    <select value={paymentForm.saleId} onChange={e => setPaymentForm({ ...paymentForm, saleId: e.target.value, amount: "" })} required>
-                      <option value="">Choose customer transaction</option>
-                      {outstandingSales.map(s => (
-                        <option key={s.id} value={s.id}>
-                          {s.customerName} — {s.receiptNumber} — Balance: {money(s.balance)}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  <label>Outstanding balance
-                    <input value={money(selectedPaymentSale?.balance)} readOnly />
-                  </label>
-
-                  <label>Payment amount (UGX) *
-                    <input type="number" min="1" step="1" max={selectedPaymentSale?.balance || undefined} value={paymentForm.amount} onChange={e => setPaymentForm({ ...paymentForm, amount: e.target.value })} required />
-                  </label>
-
-                  <label>Payment method
-                    <select value={paymentForm.paymentMethod} onChange={e => setPaymentForm({ ...paymentForm, paymentMethod: e.target.value, financialAccountId: "" })}>
-                      <option>Cash</option><option>Bank</option><option>Mobile Money</option><option>Other</option>
-                    </select>
-                  </label>
-
-                  <label>Receive installment into account *
-                    <select
-                      value={paymentForm.financialAccountId}
-                      onChange={e => setPaymentForm({ ...paymentForm, financialAccountId: e.target.value })}
-                      required
-                    >
-                      <option value="">Choose account</option>
-                      {financialAccounts
-                        .filter(account => account.type === paymentForm.paymentMethod)
-                        .map(account => (
-                          <option key={account.id} value={account.id}>
-                            {account.name}
-                          </option>
-                        ))}
-                    </select>
-                  </label>
-                </div>
-
-                <div className="form-actions">
-                  <button className="primary-button"><CreditCard size={18} /> Save Payment</button>
-                </div>
-              </form>
-
-              <div className="table-card">
-                <h3>Outstanding Transactions</h3>
-                <div className="table-scroll">
-                  <table>
-                    <thead>
-                      <tr><th>Customer</th><th>Receipt</th><th>Type</th><th>Total</th><th>Paid</th><th>Balance</th><th>Due date</th><th>Collection</th></tr>
-                    </thead>
-                    <tbody>
-                      {outstandingSales.map(s => (
-                        <tr key={s.id}>
-                          <td>{s.customerName}</td><td>{s.receiptNumber}</td><td>{s.saleType}</td>
-                          <td>{money(s.total)}</td><td>{money(s.amountPaid)}</td>
-                          <td className="debt">{money(s.balance)}</td><td>{s.dueDate || "—"}</td>
-                          <td>{s.fulfillmentStatus}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                  {outstandingSales.length === 0 && <p>No outstanding balances.</p>}
-                </div>
-              </div>
-
-              <div className="table-card">
-                <h3>Layaway Collection</h3>
-                <div className="table-scroll">
-                  <table>
-                    <thead>
-                      <tr><th>Customer</th><th>Receipt</th><th>Product</th><th>Balance</th><th>Collection status</th><th>Action</th></tr>
-                    </thead>
-                    <tbody>
-                      {sales.filter(s => s.saleType === "Layaway").map(s => (
-                        <tr key={s.id}>
-                          <td>{s.customerName}</td><td>{s.receiptNumber}</td>
-                          <td>{s.productName} × {s.quantity}</td><td>{money(s.balance)}</td>
-                          <td>{s.fulfillmentStatus}</td>
-                          <td>
-                            {s.fulfillmentStatus === "Ready for collection"
-                              ? <button className="primary-button" onClick={() => markCollected(s)}><CheckCircle size={16} /> Mark Collected</button>
-                              : s.fulfillmentStatus === "Collected"
-                                ? "Already collected"
-                                : "Awaiting full payment"}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-
-              <div className="table-card">
-                <h3>Payment History</h3>
-                <div className="table-scroll">
-                  <table>
-                    <thead>
-                      <tr><th>Date</th><th>Customer</th><th>Receipt</th><th>Payment type</th><th>Method</th><th>Amount</th></tr>
-                    </thead>
-                    <tbody>
-                      {payments.map(p => (
-                        <tr key={p.id}>
-                          <td>{new Date(p.createdAt).toLocaleString()}</td>
-                          <td>{p.customerName || "Customer"}</td>
-                          <td>{p.receiptNumber}</td>
-                          <td>{p.paymentType}</td>
-                          <td>{p.paymentMethod}</td>
-                          <td className="profit">{money(p.amount)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                  {sales.length === 0 && <p>No sales have been recorded yet.</p>}
                 </div>
               </div>
             </>
@@ -2233,397 +2514,170 @@ function App() {
           {/* EXPENSES */}
           {activePage === "Expenses" && (
             <>
-              <h2>Business Expenses</h2>
-
-              <div className="cards">
-                <div className="card"><p>Total Expenses</p><h2 className="debt">{money(totalExpenses)}</h2></div>
-                <div className="card"><p>Recorded Expenses</p><h2>{expenses.length}</h2></div>
-                <div className="card"><p>Profit After Expenses</p><h2 className={netProfit >= 0 ? "profit" : "debt"}>{money(netProfit)}</h2></div>
-              </div>
-
-              <form className="product-form" onSubmit={recordExpense}>
-                <h3>Record New Expense</h3>
-
-                <div className="form-grid">
-                  <label>Expense category *
-                    <select value={expenseForm.category} onChange={e => setExpenseForm({ ...expenseForm, category: e.target.value })}>
-                      <option>Rent</option><option>Salaries</option><option>Transport</option>
-                      <option>Electricity</option><option>Water</option><option>Internet</option>
-                      <option>Repairs and Maintenance</option><option>Marketing</option>
-                      <option>Office Supplies</option><option>Other</option>
-                    </select>
-                  </label>
-
-                  <label>Description *
-                    <input value={expenseForm.description} onChange={e => setExpenseForm({ ...expenseForm, description: e.target.value })} required />
-                  </label>
-
-                  <label>Amount (UGX) *
-                    <input type="number" min="1" value={expenseForm.amount} onChange={e => setExpenseForm({ ...expenseForm, amount: e.target.value })} required />
-                  </label>
-
-                  <label>Payment method
-                    <select value={expenseForm.paymentMethod} onChange={e => setExpenseForm({ ...expenseForm, paymentMethod: e.target.value, financialAccountId: "" })}>
-                      <option>Cash</option><option>Bank</option><option>Mobile Money</option><option>Other</option>
-                    </select>
-                  </label>
-
-                  <label>Paid from account *
-                    <select
-                      value={expenseForm.financialAccountId}
-                      onChange={e => setExpenseForm({ ...expenseForm, financialAccountId: e.target.value })}
-                      required
-                    >
-                      <option value="">Choose account</option>
-                      {financialAccounts
-                        .filter(account => account.type === expenseForm.paymentMethod)
-                        .map(account => (
-                          <option key={account.id} value={account.id}>
-                            {account.name}
-                          </option>
-                        ))}
-                    </select>
-                  </label>
-
-                  <label>Expense date *
-                    <input type="date" value={expenseForm.date} onChange={e => setExpenseForm({ ...expenseForm, date: e.target.value })} required />
-                  </label>
-                </div>
-
-                <div className="form-actions">
-                  <button type="button" className="secondary-button" onClick={() => setExpenseForm(emptyExpense)}>Clear Form</button>
-                  <button className="primary-button"><Plus size={18} /> Save Expense</button>
-                </div>
-              </form>
-
-              <div className="table-card">
-                <div className="table-heading">
-                  <h3>Expense History</h3>
-                  <button className="refresh-button" onClick={loadData}><RefreshCw size={16} /> Refresh</button>
-                </div>
-
-                <div className="table-scroll">
-                  <table>
-                    <thead>
-                      <tr><th>Date</th><th>Category</th><th>Description</th><th>Payment method</th><th>Amount</th><th>Action</th></tr>
-                    </thead>
-                    <tbody>
-                      {expenses.map(e => (
-                        <tr key={e.id}>
-                          <td>{e.expenseDate || e.createdAt}</td>
-                          <td>{e.category}</td><td>{e.description}</td>
-                          <td>{e.paymentMethod}</td>
-                          <td className="debt">{money(e.amount)}</td>
-                          <td><button className="delete-button" onClick={() => deleteExpense(e.id)}><Trash2 size={17} /></button></td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                  {expenses.length === 0 && <p>No expenses recorded yet.</p>}
-                </div>
-              </div>
-            </>
-          )}
-
-          {/* BANKING */}
-          {activePage === "Banking" && (
-            <>
-              <h2>Bank Account Management</h2>
-              <p className="muted">Monitor deposits and withdrawals.</p>
-
-              <div className="cards">
-                <div className="card"><p>Total Bank Balance</p><h2 className={totalBankBalance >= 0 ? "profit" : "debt"}>{money(totalBankBalance)}</h2></div>
-                <div className="card"><p>Total Deposits</p><h2 className="profit">{money(totalDeposits)}</h2></div>
-                <div className="card"><p>Total Withdrawals</p><h2 className="debt">{money(totalWithdrawals)}</h2></div>
-                <div className="card"><p>Bank Transactions</p><h2>{bankTransactions.length}</h2></div>
-              </div>
-
-              <form className="product-form" onSubmit={recordBankTransaction}>
-                <h3>Record Bank Transaction</h3>
-
-                <div className="form-grid">
-                  <label>Transaction type *
-                    <select value={bankForm.transactionType} onChange={e => setBankForm({ ...bankForm, transactionType: e.target.value })}>
-                      <option value="Deposit">Deposit</option>
-                      <option value="Withdrawal">Withdrawal</option>
-                    </select>
-                  </label>
-
-                  <label>Bank account name *
-                    <input value={bankForm.accountName} onChange={e => setBankForm({ ...bankForm, accountName: e.target.value })} required />
-                  </label>
-
-                  <label>Amount (UGX) *
-                    <input type="number" min="1" value={bankForm.amount} onChange={e => setBankForm({ ...bankForm, amount: e.target.value })} required />
-                  </label>
-
-                  <label>Transaction date *
-                    <input type="date" value={bankForm.transactionDate} onChange={e => setBankForm({ ...bankForm, transactionDate: e.target.value })} required />
-                  </label>
-
-                  <label>Description
-                    <input value={bankForm.description} onChange={e => setBankForm({ ...bankForm, description: e.target.value })} />
-                  </label>
-                </div>
-
-                <div className="form-actions">
-                  <button type="button" className="secondary-button" onClick={() => setBankForm(emptyBank)}>Clear Form</button>
-                  <button className="primary-button"><Plus size={18} /> Save {bankForm.transactionType}</button>
-                </div>
-              </form>
-
-              <div className="table-card">
-                <h3>Bank Account Balances</h3>
-                <div className="table-scroll">
-                  <table>
-                    <thead>
-                      <tr><th>Account</th><th>Deposits</th><th>Withdrawals</th><th>Balance</th></tr>
-                    </thead>
-                    <tbody>
-                      {bankAccountBalances.map(a => (
-                        <tr key={a.accountName}>
-                          <td>{a.accountName}</td><td>{money(a.deposits)}</td>
-                          <td>{money(a.withdrawals)}</td>
-                          <td className={a.balance >= 0 ? "profit" : "debt"}>{money(a.balance)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                  {bankAccountBalances.length === 0 && <p>No bank accounts recorded yet.</p>}
-                </div>
-              </div>
-
-              <div className="table-card">
-                <div className="table-heading">
-                  <h3>Bank Transaction History</h3>
-                  <button className="refresh-button" onClick={loadData}><RefreshCw size={16} /> Refresh</button>
-                </div>
-
-                <div className="table-scroll">
-                  <table>
-                    <thead>
-                      <tr><th>Date</th><th>Type</th><th>Account</th><th>Description</th><th>Amount</th><th>Action</th></tr>
-                    </thead>
-                    <tbody>
-                      {bankTransactions.map(t => (
-                        <tr key={t.id}>
-                          <td>{t.transactionDate}</td><td>{t.transactionType}</td>
-                          <td>{t.accountName}</td><td>{t.description || "—"}</td>
-                          <td>{money(t.amount)}</td>
-                          <td><button className="delete-button" onClick={() => deleteBankTransaction(t.id)}><Trash2 size={17} /></button></td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                  {bankTransactions.length === 0 && <p>No bank transactions yet.</p>}
-                </div>
-              </div>
-            </>
-          )}
-
-          {/* TRASH */}
-          {activePage === "Trash" && (
-            <>
               <div className="page-heading">
                 <div>
-                  <h2>Product Trash</h2>
-                  <p className="muted">
-                    Deleted products are kept here until restored.
-                  </p>
-                </div>
-                <button className="refresh-button" onClick={loadData}>
-                  <RefreshCw size={16} /> Refresh
-                </button>
-              </div>
-
-              <div className="table-card">
-                <div className="table-heading">
-                  <h3>Deleted Products ({trashedProducts.length})</h3>
-                </div>
-
-                <div className="table-scroll">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Product</th>
-                        <th>Product Code</th>
-                        <th>Buying Price</th>
-                        <th>Quantity</th>
-                        <th>Date Deleted</th>
-                        <th>Action</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {trashedProducts.map(product => (
-                        <tr key={product.id}>
-                          <td>
-                            <strong>{product.name}</strong>
-                            <small>{product.category || "Uncategorized"}</small>
-                          </td>
-                          <td>{product.sku || "—"}</td>
-                          <td>{money(product.buyingPrice)}</td>
-                          <td>{product.quantity}</td>
-                          <td>
-                            {product.deletedAt
-                              ? new Date(product.deletedAt).toLocaleString()
-                              : "—"}
-                          </td>
-                          <td>
-                            <button
-                              className="secondary-button"
-                              onClick={() => restoreProduct(product.id)}
-                            >
-                              Restore
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-
-                  {trashedProducts.length === 0 && (
-                    <p>Your Trash is empty. Deleted products will appear here.</p>
-                  )}
+                  <h2>Expense Management</h2>
+                  <p className="muted">Record and manage business expenses.</p>
                 </div>
               </div>
-            </>
-          )}
-          {/* STOCK IN */}
-          {activePage === "Stock In" && (
-            <>
-              <h2>Stock In</h2>
-              <p className="muted">Record products received from suppliers. Every purchase creates its own FIFO batch and updates inventory.</p>
+
               <div className="cards">
-                <div className="card"><p>Stock purchases</p><h2>{stockPurchases.length}</h2></div>
-                <div className="card"><p>Total purchase value</p><h2>{money(totalStockPurchases)}</h2></div>
-                <div className="card"><p>Units received (all records)</p><h2>{stockPurchases.reduce((sum, p) => sum + Number(p.quantity || 0), 0)}</h2></div>
+                <div className="card">
+                  <p>Total Expenses</p>
+                  <h2 className="debt">
+                    {money(expenses.reduce((sum, item) => sum + Number(item.amount || 0), 0))}
+                  </h2>
+                </div>
+                <div className="card">
+                  <p>Expense Records</p>
+                  <h2>{expenses.length}</h2>
+                </div>
               </div>
-              <form className="product-form" onSubmit={recordStockPurchase}>
-                <h3>Record Supplier Delivery</h3>
-                <p className="muted">Add all products received from this supplier in one purchase.</p>
 
-                <div className="form-grid">
-                  <label>Supplier name *
-                    <input value={purchaseForm.supplierName} onChange={e => setPurchaseForm({ ...purchaseForm, supplierName: e.target.value })} required />
-                  </label>
-                  <label>Purchase date *
-                    <input type="date" value={purchaseForm.purchaseDate} onChange={e => setPurchaseForm({ ...purchaseForm, purchaseDate: e.target.value })} required />
-                  </label>
-                  <label>Deliver stock to shop *
-                    <input
-                      list="smartbiz-shop-locations"
-                      value={purchaseForm.location || "Main Shop"}
-                      onChange={e => setPurchaseForm({ ...purchaseForm, location: e.target.value })}
-                      placeholder="e.g. Main Shop"
-                      required
-                    />
-                    <datalist id="smartbiz-shop-locations">
-                      {shopLocations.map(location => <option key={location} value={location} />)}
-                    </datalist>
-                  </label>
-                  <label>Payment method
-                    <select value={purchaseForm.paymentMethod} onChange={e => setPurchaseForm({ ...purchaseForm, paymentMethod: e.target.value, financialAccountId: "" })}>
-                      <option>Cash</option><option>Bank</option><option>Mobile Money</option><option>Credit</option><option>Other</option>
-                    </select>
-                  </label>
-                  {purchaseForm.paymentMethod !== "Credit" && purchaseForm.paymentMethod !== "Cash" && (
-                    <label>Paid from account *
-                      <select value={purchaseForm.financialAccountId} onChange={e => setPurchaseForm({ ...purchaseForm, financialAccountId: e.target.value })} required>
-                        <option value="">Choose account</option>
-                        {financialAccounts.filter(account => account.type === purchaseForm.paymentMethod).map(account => (
-                          <option key={account.id} value={account.id}>{account.name}</option>
-                        ))}
+              <div className="table-card" style={{ marginTop: "20px" }}>
+                <h3>Record New Expense</h3>
+                <form onSubmit={recordExpense}>
+                  <div className="form-grid">
+                    <label>
+                      Description
+                      <input
+                        type="text"
+                        value={expenseForm.description}
+                        onChange={e => setExpenseForm(current => ({ ...current, description: e.target.value }))}
+                        placeholder="e.g. Transport"
+                        required
+                      />
+                    </label>
+
+                    <label>
+                      Category
+                      <input
+                        type="text"
+                        value={expenseForm.category}
+                        onChange={e => setExpenseForm(current => ({ ...current, category: e.target.value }))}
+                        placeholder="e.g. Rent, Transport, Utilities"
+                      />
+                    </label>
+
+                    <label>
+                      Amount (UGX)
+                      <input
+                        type="number"
+                        min="1"
+                        step="1"
+                        value={expenseForm.amount}
+                        onChange={e => setExpenseForm(current => ({ ...current, amount: e.target.value }))}
+                        required
+                      />
+                    </label>
+
+                    <label>
+                      Payment Method
+                      <select
+                        value={expenseForm.paymentMethod}
+                        onChange={e => setExpenseForm(current => ({ ...current, paymentMethod: e.target.value }))}
+                      >
+                        <option value="Cash">Cash</option>
+                        <option value="Mobile Money">Mobile Money</option>
+                        <option value="Bank">Bank</option>
                       </select>
                     </label>
-                  )}
-                </div>
 
-                <div className="table-card" style={{ marginTop: "18px" }}>
-                  <div className="table-heading">
-                    <div><h3>Products in this delivery</h3><p className="muted">Type a new product name or choose an existing product. Enter its quantity, buying price and selling price.</p></div>
-                    <button type="button" className="secondary-button" onClick={addPurchaseItem}><Plus size={16} /> Add Item</button>
+                    <label>
+                      Expense Date
+                      <input
+                        type="date"
+                        value={expenseForm.date}
+                        onChange={e => setExpenseForm(current => ({ ...current, date: e.target.value }))}
+                        required
+                      />
+                    </label>
                   </div>
-                  {purchaseItems.map((item, index) => {
-                    const selected = products.find(
-                      p => p.name.trim().toLowerCase() === String(item.productName || "").trim().toLowerCase()
-                    );
-                    const lineTotal = Number(item.quantity || 0) * Number(item.buyingPrice || 0);
-                    return (
-                      <div key={index} style={{ border: "1px solid #e5e7eb", borderRadius: "10px", padding: "14px", marginBottom: "12px" }}>
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "10px", marginBottom: "12px" }}>
-                          <strong>Item {index + 1}</strong>
-                          {purchaseItems.length > 1 && <button type="button" className="delete-button" onClick={() => removePurchaseItem(index)} aria-label="Remove item"><Trash2 size={16} /></button>}
-                        </div>
-                        <div className="form-grid">
-                          <label>Product name *
-                            <input
-                              list="stock-in-product-suggestions"
-                              value={item.productName}
-                              onChange={e => updatePurchaseItem(index, "productName", e.target.value)}
-                              placeholder="Type a product name or choose a suggestion"
-                              required
-                            />
-                            {index === 0 && (
-                              <datalist id="stock-in-product-suggestions">
-                                {products.map(p => (
-                                  <option key={p.id} value={p.name}>
-                                    Current stock: {p.quantity}
-                                  </option>
-                                ))}
-                              </datalist>
-                            )}
-                          </label>
-                    <label>Quantity *
-                            <input type="number" min="1" step="1" value={item.quantity} onChange={e => updatePurchaseItem(index, "quantity", e.target.value)} required />
-                          </label>
-                          <label>Buying price per item (UGX) *
-                            <input type="number" min="1" step="1" value={item.buyingPrice} onChange={e => updatePurchaseItem(index, "buyingPrice", e.target.value)} required />
-                          </label>
-                          <label>Selling price per item (UGX) *
-                            <input type="number" min="1" step="1" value={item.sellingPrice} onChange={e => updatePurchaseItem(index, "sellingPrice", e.target.value)} required />
-                          </label>
-                          <label>Item subtotal
-                            <input value={money(lineTotal)} readOnly />
-                          </label>
-                        </div>
-                        {selected && <p className="muted">Stock now: {selected.quantity} | Stock after delivery: {Number(selected.quantity || 0) + Number(item.quantity || 0)}</p>}
-                      </div>
-                    );
-                  })}
-                </div>
 
-                <div className="sale-summary">
-                  <div><span>Different products</span><strong>{purchaseItems.filter(item => item.productName.trim()).length}</strong></div>
-                  <div><span>Total units received</span><strong>{purchaseItems.reduce((sum, item) => sum + Number(item.quantity || 0), 0)}</strong></div>
-                  <div><span>Total supplier purchase</span><strong>{money(purchaseTotal)}</strong></div>
-                </div>
-
-                <div className="form-actions">
-                  <button type="button" className="secondary-button" onClick={() => { setPurchaseForm(emptyPurchase); setPurchaseItems([{ productId: "", productName: "", quantity: "", buyingPrice: "",  }]); }}>Clear Form</button>
-                  <button className="primary-button"><Plus size={18} /> Save All Items</button>
-                </div>
-              </form>
-              <div className="table-card">
-                <h3>Stock In History</h3>
-                <div className="table-scroll">
-                  <table>
-                    <thead><tr><th>Date</th><th>Product</th><th>Supplier</th><th>Quantity</th><th>Unit cost</th><th>Total</th><th>Payment method</th><th>Action</th></tr></thead>
-                    <tbody>
-                      {stockPurchases.map(p => (
-                        <tr key={p.id}>
-                          <td>{p.purchaseDate}</td><td>{p.productName}</td><td>{p.supplierName}</td><td>{p.quantity}</td><td>{money(p.buyingPrice)}</td><td>{money(p.total)}</td><td>{p.paymentMethod}</td>
-                          <td><button className="delete-button" onClick={() => deleteStockPurchase(p.id)}><Trash2 size={17} /></button></td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                  {stockPurchases.length === 0 && <p>No stock-in records yet.</p>}
-                </div>
+                  <button type="submit" className="primary-button">
+                    Record Expense
+                  </button>
+                </form>
               </div>
+
+              <div className="table-card" style={{ marginTop: "20px" }}>
+                <h3>Expense Records</h3>
+                {expenses.length === 0 ? (
+                  <p>No expenses have been recorded yet.</p>
+                ) : (
+                  <div className="table-scroll">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Date</th>
+                          <th>Description</th>
+                          <th>Category</th>
+                          <th>Payment Method</th>
+                          <th>Amount (UGX)</th>
+                          <th>Action</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {expenses.map(expense => (
+                          <tr key={expense.id}>
+                            <td>{expense.expenseDate || expense.date || "—"}</td>
+                            <td>{expense.description || "—"}</td>
+                            <td>{expense.category || "—"}</td>
+                            <td>{expense.paymentMethod || "Cash"}</td>
+                            <td>{money(Number(expense.amount || 0))}</td>
+                            <td>
+                              <button
+                                type="button"
+                                onClick={() => requestDeleteExpense(expense.id)}
+                                disabled={!navigator.onLine || cloudStatus !== "online"}
+                              >
+                                Delete
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              {pendingDeleteExpenseId !== null && (
+                <div className="table-card" style={{ marginTop: "20px" }}>
+                  <h3>Verify Business Owner</h3>
+                  <p>Enter the registered owner's credentials to confirm expense deletion.</p>
+                  <form onSubmit={confirmDeleteExpense}>
+                    <label>
+                      Owner Email
+                      <input
+                        type="email"
+                        value={deleteEmail}
+                        onChange={e => setDeleteEmail(e.target.value)}
+                        required
+                      />
+                    </label>
+                    <label>
+                      Owner Password
+                      <input
+                        type="password"
+                        value={deletePassword}
+                        onChange={e => setDeletePassword(e.target.value)}
+                        required
+                      />
+                    </label>
+                    <button type="submit" className="primary-button" disabled={deleteBusy}>
+                      {deleteBusy ? "Verifying..." : "Confirm Deletion"}
+                    </button>
+                    <button type="button" onClick={cancelDeleteExpense} disabled={deleteBusy}>
+                      Cancel
+                    </button>
+                  </form>
+                </div>
+              )}
             </>
           )}
-
           {/* STOCK SOLD */}
+
           {activePage === "Stock Sold" && (
             <>
               <h2>Stock Sold</h2>
@@ -2638,11 +2692,11 @@ function App() {
                 <h3>Stock Sold History</h3>
                 <div className="table-scroll">
                   <table>
-                    <thead><tr><th>Date</th><th>Receipt</th><th>Customer</th><th>Product</th><th>Shop</th><th>Quantity</th><th>Unit price</th><th>Total</th><th>Cost</th><th>Profit</th><th>Paid</th></tr></thead>
+                    <thead><tr><th>Date</th><th>Receipt</th><th>Customer</th><th>Product</th><th>Size / Measurement</th><th>Shop</th><th>Quantity</th><th>Unit price</th><th>Total</th><th>Cost</th><th>Profit</th><th>Paid</th></tr></thead>
                     <tbody>
                       {sales.map(sale => (
                         <tr key={sale.id}>
-                          <td>{String(sale.createdAt || "").slice(0, 10)}</td><td>{sale.receiptNumber}</td><td>{sale.customerName}</td><td>{sale.productName}</td><td>{sale.location || "Main Shop"}</td><td>{sale.quantity}</td><td>{money(sale.sellingPrice)}</td><td>{money(sale.total)}</td><td>{money(sale.costOfGoods)}</td><td className="profit">{money(sale.grossProfit)}</td><td>{money(sale.amountPaid)}</td>
+                          <td>{String(sale.createdAt || "").slice(0, 10)}</td><td>{sale.receiptNumber}</td><td>{sale.customerName}</td><td>{sale.productName}</td><td>{sale.productSize || "—"}</td><td>{sale.location || "Main Shop"}</td><td>{sale.quantity}</td><td>{money(sale.sellingPrice)}</td><td>{money(sale.total)}</td><td>{money(sale.costOfGoods)}</td><td className="profit">{money(sale.grossProfit)}</td><td>{money(sale.amountPaid)}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -2822,7 +2876,7 @@ function App() {
                     <thead>
                       <tr>
                         <th>Purchase date</th><th>Product</th><th>Supplier</th>
-                        <th>Shop</th><th>Original quantity</th><th>Remaining quantity</th>
+                        <th>Shop</th><th>Stock age</th><th>Original quantity</th><th>Remaining quantity</th>
                         <th>Unit cost</th><th>Remaining value</th>
                       </tr>
                     </thead>
@@ -2839,6 +2893,7 @@ function App() {
                             <td>{products.find(p => p.id === b.productId)?.name || "Product"}</td>
                             <td>{b.supplierName}</td>
                             <td>{b.location || "Main Shop"}</td>
+                            <td><span className={getStockAgeStatus(b) === "New Stock" ? "profit" : "muted"}>{getStockAgeStatus(b)}</span></td>
                             <td>{b.quantityReceived}</td>
                             <td>{b.quantityRemaining}</td>
                             <td>{money(b.unitCost)}</td>
@@ -3172,6 +3227,110 @@ function App() {
             </>
           )}
 
+          {activePage === "Daily Sales" && (
+            <div className="welcome-card report-print-area">
+              <div className="page-heading">
+                <div>
+                  <h2>Daily Sales & Cashbook</h2>
+                  <p className="muted">Record each day's cash position and carry the closing balance into the next day.</p>
+                </div>
+                <button type="button" className="secondary-button" onClick={() => window.print()}>
+                  <Printer size={17} /> Print
+                </button>
+              </div>
+
+              <div className="form-grid" style={{ margin: "18px 0" }}>
+                <label>Business date
+                  <input type="date" value={dailyBalanceDate} onChange={e => setDailyBalanceDate(e.target.value)} />
+                </label>
+                <label>Opening cash (UGX)
+                  <input type="number" min="0" step="1" value={dailyOpeningCashInput}
+                    onChange={e => setDailyOpeningCashInput(e.target.value)}
+                    placeholder="Cash carried from the previous day" />
+                </label>
+              </div>
+
+              <div className="cards">
+                <div className="card"><p>Daily sales value</p><h2>{money(dailySalesValue)}</h2></div>
+                <div className="card"><p>Money received (all methods)</p><h2>{money(dailyMoneyReceived)}</h2></div>
+                <div className="card"><p>Daily expenses</p><h2>{money(dailyExpenseTotal)}</h2></div>
+                <div className="card"><p>Money deposited</p><h2>{money(dailyDeposits)}</h2></div>
+                <div className="card"><p>Net profit</p><h2 className={dailyNetProfit >= 0 ? "profit" : "loss"}>{money(dailyNetProfit)}</h2></div>
+                <div className="card"><p>Cash remaining</p><h2 className="profit">{money(dailyClosingCash)}</h2></div>
+              </div>
+
+              <div className="table-card" style={{ marginTop: "20px" }}>
+                <h3>Daily cash calculation</h3>
+                <div className="table-scroll">
+                  <table>
+                    <tbody>
+                      <tr><td>Opening cash carried forward</td><td>{money(dailyOpeningCash)}</td></tr>
+                      <tr><td>Cash payments received today</td><td>{money(dailyCashReceived)}</td></tr>
+                      <tr><td>Less: cash expenses today</td><td>− {money(dailyCashExpenses)}</td></tr>
+                      <tr><td>Less: bank deposits entered in Banking</td><td>− {money(dailyDeposits)}</td></tr>
+                      <tr><td>Add: bank withdrawals entered in Banking</td><td>+ {money(dailyWithdrawals)}</td></tr>
+                      <tr><th>Closing cash to carry forward</th><th>{money(dailyClosingCash)}</th></tr>
+                    </tbody>
+                  </table>
+                </div>
+                <p className="muted">
+                  Save this day's cashbook. The closing cash will become the next calendar day's opening cash.
+                  Bank deposits are entered manually in Banking; they are not expenses and do not reduce net profit.
+                </p>
+                <button type="button" className="primary-button" onClick={saveDailyCashbook}>
+                  <CheckCircle size={17} /> Save Daily Balance
+                </button>
+                {savedDailyBalance && <p className="muted">A saved cashbook exists for this date.</p>}
+              </div>
+
+              <div className="table-card" style={{ marginTop: "20px" }}>
+                <h3>Sales recorded on {dailyBalanceDate}</h3>
+                {dailySalesRows.length === 0 ? <p>No sales recorded on this date.</p> : (
+                  <div className="table-scroll"><table>
+                    <thead><tr><th>Receipt</th><th>Product</th><th>Qty</th><th>Sale value</th><th>Paid at sale</th><th>Profit</th></tr></thead>
+                    <tbody>{dailySalesRows.map(sale => (
+                      <tr key={sale.id}>
+                        <td>{sale.receiptNumber || "—"}</td><td>{sale.productName || "—"}</td>
+                        <td>{sale.quantity || 0}</td><td>{money(sale.total)}</td>
+                        <td>{money(sale.amountPaid)}</td><td>{money(sale.grossProfit)}</td>
+                      </tr>
+                    ))}</tbody>
+                  </table></div>
+                )}
+              </div>
+
+              <div className="table-card" style={{ marginTop: "20px" }}>
+                <h3>Expenses recorded on {dailyBalanceDate}</h3>
+                {dailyExpenseRows.length === 0 ? <p>No expenses recorded on this date.</p> : (
+                  <div className="table-scroll"><table>
+                    <thead><tr><th>Expense</th><th>Category</th><th>Payment method</th><th>Amount</th></tr></thead>
+                    <tbody>{dailyExpenseRows.map(expense => (
+                      <tr key={expense.id}>
+                        <td>{expense.description || "—"}</td><td>{expense.category || "—"}</td>
+                        <td>{expense.paymentMethod || "Cash"}</td><td>{money(expense.amount)}</td>
+                      </tr>
+                    ))}</tbody>
+                  </table></div>
+                )}
+              </div>
+
+              <div className="table-card" style={{ marginTop: "20px" }}>
+                <h3>Bank deposits and withdrawals on {dailyBalanceDate}</h3>
+                {dailyBankRows.length === 0 ? <p>No bank transactions recorded on this date. Enter deposits manually in Banking.</p> : (
+                  <div className="table-scroll"><table>
+                    <thead><tr><th>Type</th><th>Bank account</th><th>Description</th><th>Amount</th></tr></thead>
+                    <tbody>{dailyBankRows.map(transaction => (
+                      <tr key={transaction.id}>
+                        <td>{transaction.transactionType}</td><td>{transaction.accountName}</td>
+                        <td>{transaction.description || "—"}</td><td>{money(transaction.amount)}</td>
+                      </tr>
+                    ))}</tbody>
+                  </table></div>
+                )}
+              </div>
+            </div>
+          )}
+
           {activePage === "Reports" && (
             <div className="welcome-card report-print-area">
               <h2>Business Reports</h2>
@@ -3287,6 +3446,97 @@ function App() {
                 Outstanding debts show the current balance across all sales.
               </p>
             </div>
+          )}
+
+          {activePage === "Banking" && (
+            <>
+              <div className="page-heading">
+                <div>
+                  <h2>Banking</h2>
+                  <p className="muted">Record and review deposits and withdrawals for your business bank accounts.</p>
+                </div>
+              </div>
+
+              <div className="cards">
+                <div className="card"><p>Bank Balance</p><h2 className="profit">{money(totalBankBalance)}</h2></div>
+                <div className="card"><p>Total Deposits</p><h2>{money(totalDeposits)}</h2></div>
+                <div className="card"><p>Total Withdrawals</p><h2>{money(totalWithdrawals)}</h2></div>
+                <div className="card"><p>Bank Accounts Used</p><h2>{bankAccountNames.length}</h2></div>
+              </div>
+
+              <form className="product-form" onSubmit={recordBankTransaction}>
+                <h3>Record Bank Transaction</h3>
+                <div className="form-grid">
+                  <label>Transaction type *
+                    <select value={bankForm.transactionType} onChange={e => setBankForm({ ...bankForm, transactionType: e.target.value })} required>
+                      <option>Deposit</option>
+                      <option>Withdrawal</option>
+                    </select>
+                  </label>
+                  <label>Bank account name *
+                    <input list="smartbiz-bank-accounts" value={bankForm.accountName} onChange={e => setBankForm({ ...bankForm, accountName: e.target.value })} placeholder="Enter registered bank account" required />
+                    <datalist id="smartbiz-bank-accounts">
+                      {financialAccounts.filter(account => account.type === "Bank").map(account => <option key={account.id} value={account.name} />)}
+                    </datalist>
+                  </label>
+                  <label>Amount (UGX) *
+                    <input type="number" min="1" step="1" value={bankForm.amount} onChange={e => setBankForm({ ...bankForm, amount: e.target.value })} required />
+                  </label>
+                  <label>Transaction date *
+                    <input type="date" value={bankForm.transactionDate} onChange={e => setBankForm({ ...bankForm, transactionDate: e.target.value })} required />
+                  </label>
+                  <label>Description
+                    <input value={bankForm.description} onChange={e => setBankForm({ ...bankForm, description: e.target.value })} placeholder="Transaction details" />
+                  </label>
+                </div>
+                <div className="form-actions">
+                  <button type="submit" className="primary-button"><Plus size={18} /> Save Bank Transaction</button>
+                </div>
+                <p className="muted">Create the bank account first under Financial Management, using the same account name.</p>
+              </form>
+
+              <div className="table-card">
+                <h3>Bank Account Balances</h3>
+                <div className="table-scroll">
+                  <table>
+                    <thead><tr><th>Bank Account</th><th>Deposits</th><th>Withdrawals</th><th>Balance</th></tr></thead>
+                    <tbody>
+                      {bankAccountBalances.map(account => (
+                        <tr key={account.accountName}>
+                          <td>{account.accountName}</td>
+                          <td>{money(account.deposits)}</td>
+                          <td>{money(account.withdrawals)}</td>
+                          <td className={account.balance >= 0 ? "profit" : "debt"}>{money(account.balance)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  {bankAccountBalances.length === 0 && <p>No bank transactions recorded yet.</p>}
+                </div>
+              </div>
+
+              <div className="table-card">
+                <h3>Bank Transaction History</h3>
+                <div className="table-scroll">
+                  <table>
+                    <thead><tr><th>Date</th><th>Account</th><th>Type</th><th>Description</th><th>Amount</th><th>Action</th></tr></thead>
+                    <tbody>
+                      {bankTransactions.map(transaction => (
+                        <tr key={transaction.id}>
+                          <td>{transaction.transactionDate}</td>
+                          <td>{transaction.accountName}</td>
+                          <td>{transaction.transactionType}</td>
+                          <td>{transaction.description || "—"}</td>
+                          <td className={transaction.transactionType === "Deposit" ? "profit" : "debt"}>{money(transaction.amount)}</td>
+                          <td><button type="button" className="delete-button" onClick={() => deleteBankTransaction(transaction.id)}>Delete</button></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  {bankTransactions.length === 0 && <p>No bank transactions recorded yet.</p>}
+                </div>
+              </div>
+            </>
           )}
 
           {activePage === "Financial Management" && (
@@ -3445,9 +3695,10 @@ function App() {
           )}
 
           {activePage === "Settings" && (
-            <div className="welcome-card">
+            <div>
               <h2>Settings</h2>
               <p>Application settings and configurations.</p>
+              <ProtectedCleanup />
             </div>
           )}
 
@@ -3514,18 +3765,95 @@ function App() {
         </div>
       )}
 
+      {/* EXPENSE DELETE PASSWORD CONFIRMATION */}
+      {pendingDeleteExpenseId !== null && (
+        <div className="modal-overlay" style={{
+          position: "fixed", top: 0, left: 0, right: 0, bottom: 0,
+          backgroundColor: "rgba(0,0,0,0.5)", display: "flex",
+          alignItems: "center", justifyContent: "center", zIndex: 1100
+        }}>
+          <div className="modal-content" style={{
+            background: "#fff", padding: "24px", borderRadius: "12px",
+            width: "100%", maxWidth: "400px",
+            boxShadow: "0 10px 25px rgba(0,0,0,0.1)"
+          }}>
+            <h3 style={{ marginTop: 0 }}>Verify Owner to Delete Expense</h3>
+            <p style={{ fontSize: "14px", color: "#555", marginBottom: "20px" }}>
+              Enter the registered business owner's email and password to confirm this deletion.
+            </p>
+
+            <form onSubmit={confirmDeleteExpense}>
+              <label style={{
+                display: "block", marginBottom: "12px",
+                fontSize: "14px", fontWeight: "bold"
+              }}>
+                Owner Email
+                <input
+                  type="email"
+                  value={deleteEmail}
+                  onChange={e => setDeleteEmail(e.target.value)}
+                  required
+                  disabled={deleteBusy}
+                  style={{
+                    width: "100%", padding: "10px", marginTop: "4px",
+                    borderRadius: "6px", border: "1px solid #ccc"
+                  }}
+                />
+              </label>
+
+              <label style={{
+                display: "block", marginBottom: "20px",
+                fontSize: "14px", fontWeight: "bold"
+              }}>
+                Password
+                <input
+                  type="password"
+                  value={deletePassword}
+                  onChange={e => setDeletePassword(e.target.value)}
+                  required
+                  disabled={deleteBusy}
+                  style={{
+                    width: "100%", padding: "10px", marginTop: "4px",
+                    borderRadius: "6px", border: "1px solid #ccc"
+                  }}
+                />
+              </label>
+
+              <div style={{
+                display: "flex", justifyContent: "flex-end", gap: "10px"
+              }}>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={cancelDeleteExpense}
+                  disabled={deleteBusy}
+                >
+                  Cancel
+                </button>
+
+                <button
+                  type="submit"
+                  className="delete-button"
+                  style={{
+                    backgroundColor: "#dc2626", color: "white",
+                    padding: "8px 16px", borderRadius: "6px",
+                    border: "none", cursor: "pointer"
+                  }}
+                  disabled={deleteBusy}
+                >
+                  {deleteBusy ? "Verifying..." : "Delete Expense"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
       </main>
     </div>
   );
 }
 
 export default App;
-
-
-
-
-
-
 
 
 
