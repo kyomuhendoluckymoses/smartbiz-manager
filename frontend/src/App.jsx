@@ -2308,10 +2308,18 @@ function startEditProduct(product) {
                         autoComplete="off"
                         onChange={e => {
                           const searchValue = e.target.value;
-                          const match = products.find(p =>
-                            getShopStock(p.id, saleForm.location || "Main Shop") > 0 &&
-                            `${p.name}${p.sku ? " (" + p.sku + ")" : ""}`.trim().toLowerCase() === searchValue.trim().toLowerCase()
-                          );
+                          const match = products.find(p => {
+  const sizes = productVariants
+    .filter(v => String(v.productId) === String(p.id))
+    .map(v => v.name)
+    .filter(Boolean);
+
+  const sizeText = sizes.length ? ` — Sizes: ${sizes.join(", ")}` : "";
+  const optionValue = `${p.name}${p.sku ? " (" + p.sku + ")" : ""}${sizeText}`;
+
+  return getShopStock(p.id, saleForm.location || "Main Shop") > 0 &&
+    optionValue.trim().toLowerCase() === searchValue.trim().toLowerCase();
+});
                           setSaleProductSearch(searchValue);
                           setSaleForm(current => ({
                             ...current,
@@ -2324,10 +2332,24 @@ function startEditProduct(product) {
                         required
                       />
                       <datalist id="smartbiz-sale-products">
-                        {products.filter(p => getShopStock(p.id, saleForm.location || "Main Shop") > 0).map(p => (
-                          <option key={p.id} value={`${p.name}${p.sku ? " (" + p.sku + ")" : ""}`} />
-                        ))}
-                      </datalist>
+  {products
+    .filter(p => getShopStock(p.id, saleForm.location || "Main Shop") > 0)
+    .map(p => {
+      const sizes = productVariants
+        .filter(v => String(v.productId) === String(p.id))
+        .map(v => v.name)
+        .filter(Boolean);
+
+      const sizeText = sizes.length ? ` — Sizes: ${sizes.join(", ")}` : "";
+
+      return (
+        <option
+          key={p.id}
+          value={`${p.name}${p.sku ? " (" + p.sku + ")" : ""}${sizeText}`}
+        />
+      );
+    })}
+</datalist>
                     </label>
 
                     <label>Size / Measurement {selectedProductVariants.length > 0 ? "*" : "(optional)"}
@@ -3854,6 +3876,10 @@ function startEditProduct(product) {
 }
 
 export default App;
+
+
+
+
 
 
 
