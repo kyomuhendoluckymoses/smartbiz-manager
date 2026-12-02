@@ -443,7 +443,9 @@ function App() {
     for (const batch of batches) {
       if (remaining <= 0) break;
       const taken = Math.min(remaining, Number(batch.quantityRemaining || 0));
-      const unitCost = Number(batch.unitCost);
+      const batchCost = Number(batch.unitCost);
+      const fallbackCost = Number(products.find(p => String(p.id) === String(productId))?.buyingPrice);
+      const unitCost = Number.isFinite(batchCost) && batchCost > 0 ? batchCost : fallbackCost;
       if (!Number.isFinite(unitCost) || unitCost <= 0) costKnown = false;
       else cost += taken * unitCost;
       remaining -= taken;
@@ -482,8 +484,10 @@ function App() {
             const batchQuantity = Number(batch.quantityRemaining || 0);
             const quantityTaken = Math.min(quantityToPlan, batchQuantity);
             if (quantityTaken <= 0) continue;
-            const unitCost = Number(batch.unitCost);
-            if (!Number.isFinite(unitCost) || unitCost <= 0) throw new Error("Sale blocked: stock batch has no recorded buying cost. Enter its actual buying cost before selling.");
+            const batchCost = Number(batch.unitCost);
+            const fallbackCost = Number(selectedProduct?.buyingPrice);
+            const unitCost = Number.isFinite(batchCost) && batchCost > 0 ? batchCost : fallbackCost;
+            if (!Number.isFinite(unitCost) || unitCost <= 0) throw new Error("Sale blocked: enter the correct product buying price before selling.");
             fifoPlan.push({ batch, quantityTaken, unitCost }); quantityToPlan -= quantityTaken;
           }
           if (quantityToPlan > 0) throw new Error("FIFO batches do not contain enough stock.");
@@ -2215,5 +2219,6 @@ function App() {
 }
 
 export default App;
+
 
 
