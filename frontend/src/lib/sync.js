@@ -1,10 +1,16 @@
-
 import { db, syncTables, syncState } from "../db";
 import { supabase } from "./supabase";
 import { getAuthorizedBusiness } from "./businessAccess";
 
 const TABLES = [...syncTables];
 const DELETION_ENTITY = "syncDeletions";
+
+// Always include productVariants in transactions, so hooks that touch it
+// (for example when products or stock batches change) don't fail with
+// "Table productVariants not part of transaction".
+const txTables = () => [
+  ...new Set([...TABLES.map(table => db.table(table)), db.productVariants])
+];
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -17,10 +23,15 @@ const FOREIGN_KEYS = [
   "financialAccountId",
   "accountId",
   "referenceId",
+  "variantId",
 ];
 
 const LINK_TARGETS = {
-  sales: { customerSyncId: "customers", productSyncId: "products" },
+  sales: {
+    customerSyncId: "customers",
+    productSyncId: "products",
+    variantSyncId: "productVariants",
+  },
   payments: { customerSyncId: "customers", saleSyncId: "sales" },
   stockPurchases: {
     productSyncId: "products",
@@ -28,6 +39,7 @@ const LINK_TARGETS = {
   },
   stockBatches: {
     productSyncId: "products",
+    variantSyncId: "productVariants",
   },
   financialTransactions: { accountSyncId: "financialAccounts" },
   stockTransfers: { productSyncId: "products" },
@@ -103,11 +115,22 @@ function addLinks(table, record, maps) {
     return true;
   };
 
+  // A size (variant) link is optional: record it when the variant is known.
+  const linkVariant = () => {
+    if (record.variantId == null || record.variantId === "") return;
+
+    const variantSyncId = linkFor(maps.productVariants, record.variantId);
+
+    if (variantSyncId) links.variantSyncId = variantSyncId;
+  };
+
   let valid = true;
 
   if (table === "sales") {
     valid = ok("customerSyncId", maps.customers, record.customerId) &&
       ok("productSyncId", maps.products, record.productId);
+
+    if (valid) linkVariant();
   } else if (table === "productVariants") {
     valid = ok("productSyncId", maps.products, record.productId);
   } else if (table === "payments") {
@@ -119,6 +142,8 @@ function addLinks(table, record, maps) {
         record.financialAccountId);
   } else if (table === "stockBatches") {
     valid = ok("productSyncId", maps.products, record.productId);
+
+    if (valid) linkVariant();
 
     if (valid && record.purchaseId != null && record.purchaseId !== "") {
       const purchaseSyncId = linkFor(
@@ -159,7 +184,7 @@ function cloudLinksResolvable(table, record, knownIds) {
   const links = record._syncLinks || {};
 
   for (const [field, target] of Object.entries(LINK_TARGETS[table] || {})) {
-    if (links[field] && !knownIds[target].has(links[field])) return false;
+    if (links[field] && !knownIds[target]?.has(links[field])) return false;
   }
 
   if (table === "financialTransactions" && links.referenceSyncId) {
@@ -178,9 +203,18 @@ function relationshipChanges(table, record, maps) {
   const get = (target, syncId) =>
     syncId ? maps[target]?.get(syncId) ?? null : null;
 
+  const variantChange = () => {
+    if (links.variantSyncId) {
+      changes.variantId = get("productVariants", links.variantSyncId);
+    } else if (record.variantId != null) {
+      changes.variantId = record.variantId; // legacy cloud record
+    }
+  };
+
   if (table === "sales") {
     changes.customerId = get("customers", links.customerSyncId);
     changes.productId = get("products", links.productSyncId);
+    variantChange();
   } else if (table === "productVariants") {
     changes.productId = get("products", links.productSyncId);
   } else if (table === "payments") {
@@ -192,6 +226,7 @@ function relationshipChanges(table, record, maps) {
       get("financialAccounts", links.financialAccountSyncId);
   } else if (table === "stockBatches") {
     changes.productId = get("products", links.productSyncId);
+    variantChange();
 
     if (links.purchaseSyncId) {
       const purchaseId = get("stockPurchases", links.purchaseSyncId);
@@ -315,7 +350,7 @@ async function runSync({ safeMode = false } = {}) {
   if (duplicateRepairs.length) {
     await db.transaction(
       "rw",
-      ...TABLES.map(table => db.table(table)),
+      ...txTables(),
       async () => {
         for (const repair of duplicateRepairs) {
           await db.table(repair.table).update(
@@ -615,7 +650,7 @@ async function runSync({ safeMode = false } = {}) {
   try {
     await db.transaction(
       "rw",
-      ...TABLES.map(table => db.table(table)),
+      ...txTables(),
       db.syncDeletions,
       async () => {
         for (const table of TABLES) {
