@@ -454,7 +454,11 @@ function App() {
   }
 
   const fifoPreview = selectedProduct ? calculateFifoPreview(selectedProduct.id, saleQuantity) : { cost: 0, available: false };
-  const saleProfit = saleTotal - fifoPreview.cost;
+  const fallbackBuyingPrice = Number(selectedProduct?.buyingPrice || 0);
+  const profitCost = fifoPreview.available && fifoPreview.costKnown && fifoPreview.cost > 0
+    ? fifoPreview.cost
+    : fallbackBuyingPrice * saleQuantity;
+  const saleProfit = saleTotal - profitCost;
 
   async function recordSale(e) {
     e.preventDefault(); setError(""); setSuccess("");
@@ -1299,7 +1303,7 @@ function App() {
                   <div className="sale-summary">
                     <div><span>Quantity × unit price</span><strong>{saleQuantity} × {money(Number(saleForm.sellingPrice) || 0)}</strong></div>
                     <div><span>Total sale (calculated)</span><strong>{money(saleTotal)}</strong></div>
-                    <div><span>FIFO stock cost</span><strong>{money(fifoPreview.cost)}</strong></div>
+                    <div><span>Buying cost</span><strong>{money(profitCost)}</strong></div>
                     <div><span>Expected gross profit</span><strong>{money(saleProfit)}</strong></div>
                     <div><span>Amount paid</span><strong>{money(amountPaid)}</strong></div>
                     <div><span>Customer balance</span><strong>{money(remainingBalance)}</strong></div>
@@ -2219,6 +2223,7 @@ function App() {
 }
 
 export default App;
+
 
 
 
