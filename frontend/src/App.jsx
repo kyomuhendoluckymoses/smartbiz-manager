@@ -418,7 +418,7 @@ function App() {
       .reduce((sum, t) => sum + (inflowTypes.includes(t.transactionType) ? 1 : -1) * Number(t.amount || 0), 0);
 
   function getShopStock(productId, location) {
-    return stockBatches.filter(batch => batch.productId === productId && normalizeLocation(batch.location || "Main Shop") === normalizeLocation(location))
+    return stockBatches.filter(batch => String(batch.productId) === String(productId) && normalizeLocation(batch.location || "Main Shop") === normalizeLocation(location))
       .reduce((sum, batch) => sum + Number(batch.quantityRemaining || 0), 0);
   }
 
@@ -437,7 +437,7 @@ function App() {
   const remainingBalance = Math.max(0, saleTotal - amountPaid);
 
   function calculateFifoPreview(productId, quantity) {
-    const batches = stockBatches.filter(b => b.productId === productId && (selectedProductVariants.length ? selectedSaleVariant && String(b.variantId) === String(selectedSaleVariant.id) : !b.variantId) && normalizeLocation(b.location || "Main Shop") === normalizeLocation(saleForm.location || "Main Shop") && Number(b.quantityRemaining || 0) > 0)
+    const batches = stockBatches.filter(b => String(b.productId) === String(productId) && (selectedProductVariants.length ? selectedSaleVariant && String(b.variantId) === String(selectedSaleVariant.id) : !b.variantId) && normalizeLocation(b.location || "Main Shop") === normalizeLocation(saleForm.location || "Main Shop") && Number(b.quantityRemaining || 0) > 0)
       .sort((a, b) => String(a.purchaseDate).localeCompare(String(b.purchaseDate)) || a.id - b.id);
     let remaining = quantity; let cost = 0; let costKnown = true;
     for (const batch of batches) {
@@ -476,8 +476,8 @@ function App() {
       await db.transaction("rw", db.products, db.sales, db.customers, db.payments, db.stockBatches, db.productVariants, db.financialAccounts, db.financialTransactions, async () => {
           const product = await db.products.get(selectedProduct.id);
           if (!product || Number(product.quantity || 0) < saleQuantity) throw new Error("Business-wide stock changed. Refresh and try again.");
-          const batches = await db.stockBatches.where("productId").equals(product.id).toArray();
-          const availableBatches = batches.filter(b => (selectedProductVariants.length ? selectedSaleVariant && String(b.variantId) === String(selectedSaleVariant.id) : !b.variantId) && normalizeLocation(b.location || "Main Shop") === normalizeLocation(saleForm.location || "Main Shop") && Number(b.quantityRemaining || 0) > 0).sort((a, b) => String(a.purchaseDate).localeCompare(String(b.purchaseDate)) || a.id - b.id);
+          const batches = await db.stockBatches.toArray();
+          const availableBatches = batches.filter(b => String(b.productId) === String(product.id) && (selectedProductVariants.length ? selectedSaleVariant && String(b.variantId) === String(selectedSaleVariant.id) : !b.variantId) && normalizeLocation(b.location || "Main Shop") === normalizeLocation(saleForm.location || "Main Shop") && Number(b.quantityRemaining || 0) > 0).sort((a, b) => String(a.purchaseDate).localeCompare(String(b.purchaseDate)) || a.id - b.id);
           let quantityToPlan = saleQuantity; const fifoPlan = [];
           for (const batch of availableBatches) {
             if (quantityToPlan <= 0) break;
@@ -921,7 +921,7 @@ function App() {
     if (!product) return 0;
     let quantityToValue = Math.max(0, Number(product.quantity || 0));
     let value = 0;
-    const batches = stockBatches.filter(b => b.productId === productId && Number(b.quantityRemaining || 0) > 0)
+    const batches = stockBatches.filter(b => String(b.productId) === String(productId) && Number(b.quantityRemaining || 0) > 0)
       .slice()
       .sort((a, b) => String(a.purchaseDate || "").localeCompare(String(b.purchaseDate || "")) || Number(a.id || 0) - Number(b.id || 0));
     for (const batch of batches) {
@@ -2219,6 +2219,7 @@ function App() {
 }
 
 export default App;
+
 
 
 
