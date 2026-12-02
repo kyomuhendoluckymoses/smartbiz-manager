@@ -1538,7 +1538,7 @@ function App() {
                         <th>Size / Measurement</th>
                         <th>Category</th>
                         <th>Total Stock</th>
-                        {shopLocations.map(location => <th key={location}>{location}</th>)}
+                        <th>Main Shop</th>
                         <th>Stock Status</th>
                         <th>Actual FIFO Stock Value</th>
                       </tr>
@@ -1581,10 +1581,7 @@ function App() {
                             </td>
                             <td>{p.category || "Uncategorized"}</td>
                             <td><strong style={{ fontSize: "16px", color: quantity <= 0 ? "#dc2626" : "inherit" }}>{quantity}</strong></td>
-                            {shopLocations.map(location => {
-                              const shopQuantity = getShopStock(p.id, location);
-                              return (<td key={location}><strong style={{ color: shopQuantity <= 0 ? "#9ca3af" : "inherit" }}>{shopQuantity}</strong></td>);
-                            })}
+                            <td><strong>{getShopStock(p.id, "Main Shop")}</strong></td>
                             <td><span style={{ ...statusStyle, display: "inline-block", padding: "5px 10px", borderRadius: "20px", fontSize: "11px", fontWeight: 700, whiteSpace: "nowrap" }}>{status}</span></td>
                             <td>{money(getProductStockValue(p.id))}</td>
                           </tr>
@@ -1601,7 +1598,7 @@ function App() {
                 <div className="table-scroll">
                   <table>
                     <thead>
-                      <tr><th>Product</th><th>Size / Measurement</th><th>Total</th>{shopLocations.map(location => <th key={location}>{location}</th>)}<th>Stock Value</th></tr>
+                      <tr><th>Product</th><th>Size / Measurement</th><th>Total</th><th>Main Shop</th><th>Stock Value</th></tr>
                     </thead>
                     <tbody>
                       {filteredStockProducts.flatMap(p => {
@@ -1615,10 +1612,7 @@ function App() {
                               <td><strong>{p.name}</strong></td>
                               <td>{v.name}</td>
                               <td><strong style={{ color: total <= 0 ? "#dc2626" : "inherit" }}>{total}</strong></td>
-                              {shopLocations.map(location => {
-                                const q = getVariantStock(v.id, location);
-                                return <td key={location}><strong style={{ color: q <= 0 ? "#9ca3af" : "inherit" }}>{q}</strong></td>;
-                              })}
+                              <td><strong>{getVariantStock(v.id, "Main Shop")}</strong></td>
                               <td>{money(value)}</td>
                             </tr>
                           );
@@ -2221,3 +2215,5 @@ function App() {
 }
 
 export default App;
+
+
