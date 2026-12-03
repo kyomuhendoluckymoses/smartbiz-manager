@@ -5,7 +5,20 @@ import {
   RefreshCw, Printer, Eye, X, CreditCard, CheckCircle, ArrowLeftRight
 } from "lucide-react";
 
-import { db, deleteWithSync } from "./db";
+import {
+  ResponsiveContainer,
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  Legend,
+  PieChart,
+  Pie
+} from "recharts";
+
+import { db, deleteWithSync, deleteProductAndStockWithSync } from "./db";
 import { syncLocalToCloud } from "./lib/sync";
 import { supabase, supabaseUrl, supabaseKey } from "./lib/supabase";
 import ProtectedCleanup from "./ProtectedCleanup";
@@ -41,7 +54,14 @@ const emptyPurchase = {
   buyingPrice: "", purchaseDate: today(), paymentMethod: "Cash", financialAccountId: ""
 };
 
+
+function getDisplayProductName(product) {
+  if (!product) return "";
+  return String(product.name || "");
+}
+
 function App() {
+  const [showReportGraphs, setShowReportGraphs] = useState(false);
   const [session, setSession] = useState(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [authEmail, setAuthEmail] = useState("");
@@ -126,6 +146,11 @@ function App() {
   const [stockSearch, setStockSearch] = useState("");
   const [stockFilter, setStockFilter] = useState("All");
   const [sales, setSales] = useState([]);
+  const [salesHistoryView, setSalesHistoryView] = useState("today");
+  const [salesHistoryDate, setSalesHistoryDate] = useState(today());
+  const [salesHistoryMonth, setSalesHistoryMonth] = useState(today().slice(0, 7));
+  const [salesHistorySearch, setSalesHistorySearch] = useState("");
+  const [salesHistoryPage, setSalesHistoryPage] = useState(1);
   const [customers, setCustomers] = useState([]);
   const [payments, setPayments] = useState([]);
   const [expenses, setExpenses] = useState([]);
@@ -135,6 +160,11 @@ function App() {
   const [productVariants, setProductVariants] = useState([]);
   const [variantRows, setVariantRows] = useState([{ name: "", quantity: "" }]);
   const [stockTransfers, setStockTransfers] = useState([]);
+  const [stockReportMode, setStockReportMode] = useState("daily");
+  const [stockReportDate, setStockReportDate] = useState(today());
+  const [stockReportMonth, setStockReportMonth] = useState(today().slice(0, 7));
+  const [stockReportProduct, setStockReportProduct] = useState("all");
+  const [stockReportLocation, setStockReportLocation] = useState("Main Shop");
   const [financialAccounts, setFinancialAccounts] = useState([]);
   const [financialTransactions, setFinancialTransactions] = useState([]);
   const [dailyBalances, setDailyBalances] = useState([]);
@@ -152,6 +182,8 @@ function App() {
 
   const [editingProductId, setEditingProductId] = useState(null);
   const [pendingDeleteId, setPendingDeleteId] = useState(null);
+  const [pendingRestoreId, setPendingRestoreId] = useState(null);
+  const [pendingPermanentDeleteId, setPendingPermanentDeleteId] = useState(null);
   const [pendingDeleteExpenseId, setPendingDeleteExpenseId] = useState(null);
   const [deleteEmail, setDeleteEmail] = useState("");
   const [deletePassword, setDeletePassword] = useState("");
@@ -233,25 +265,56 @@ function App() {
 
           if (openingQuantity > 0) {
             const openingCost = Number(product.buyingPrice || 0);
+            const variants = await db.productVariants
+              .where("productId").equals(product.id).toArray();
 
-            await db.stockBatches.add({
-              productId: product.id,
-              purchaseId: null,
-              supplierName: "Opening stock",
-              quantityReceived: openingQuantity,
-              quantityRemaining: openingQuantity,
-              unitCost: openingCost,
-              purchaseDate: "2000-01-01",
-              createdAt: new Date().toISOString(),
-              receivedAt: "2000-01-01T00:00:00.000Z",
-              location: "Main Shop",
-              batchType: "Opening stock"
-            });
+            if (variants.length > 0) {
+              // Preserve each registered size separately; never create a generic
+              // batch that could be mistaken for any mattress size.
+              for (const variant of variants) {
+                const variantPurchases = purchases
+                  .filter(purchase => String(purchase.variantId) === String(variant.id))
+                  .reduce((sum, purchase) => sum + Number(purchase.quantity || 0), 0);
+                const variantQuantity = Math.max(0, Number(variant.quantity || 0) - variantPurchases);
+                if (variantQuantity <= 0) continue;
+                await db.stockBatches.add({
+                  productId: product.id,
+                  variantId: variant.id,
+                  productSize: variant.name || "",
+                  purchaseId: null,
+                  supplierName: "Opening stock",
+                  quantityReceived: variantQuantity,
+                  quantityRemaining: variantQuantity,
+                  unitCost: openingCost,
+                  purchaseDate: "2000-01-01",
+                  createdAt: new Date().toISOString(),
+                  receivedAt: "2000-01-01T00:00:00.000Z",
+                  location: "Main Shop",
+                  batchType: "Opening stock"
+                });
+              }
+            } else {
+              await db.stockBatches.add({
+                productId: product.id,
+                purchaseId: null,
+                supplierName: "Opening stock",
+                quantityReceived: openingQuantity,
+                quantityRemaining: openingQuantity,
+                unitCost: openingCost,
+                purchaseDate: "2000-01-01",
+                createdAt: new Date().toISOString(),
+                receivedAt: "2000-01-01T00:00:00.000Z",
+                location: "Main Shop",
+                batchType: "Opening stock"
+              });
+            }
           }
 
           for (const purchase of purchases) {
             await db.stockBatches.add({
               productId: product.id,
+              variantId: purchase.variantId || null,
+              productSize: purchase.productSize || "",
               purchaseId: purchase.id,
               supplierName: purchase.supplierName || "Supplier",
               quantityReceived: Number(purchase.quantity || 0),
@@ -260,7 +323,7 @@ function App() {
               purchaseDate: purchase.purchaseDate || today(),
               createdAt: purchase.createdAt || new Date().toISOString(),
               receivedAt: purchase.createdAt || (purchase.purchaseDate ? `${purchase.purchaseDate}T00:00:00.000Z` : "2000-01-01T00:00:00.000Z"),
-              location: "Main Shop",
+              location: purchase.location || "Main Shop",
               batchType: "Stock purchase"
             });
           }
@@ -522,16 +585,106 @@ function App() {
 
     try {
       if (editingProductId !== null) {
-        await db.products.update(editingProductId, {
-          name: form.name.trim(),
-          category: form.category.trim(),
-          sku: form.sku.trim(),
-          buyingPrice: buying,
-          sellingPrice: selling
+        await db.transaction("rw", db.products, db.productVariants, db.stockBatches, async () => {
+          const now = new Date().toISOString();
+          const product = await db.products.get(editingProductId);
+          if (!product) throw new Error("Product not found. Refresh and try again.");
+
+          const existingVariants = await db.productVariants
+            .where("productId").equals(product.id).toArray();
+          const existingNames = new Set(existingVariants.map(v => String(v.name || "").trim().toLowerCase()));
+          const seenNewNames = new Set();
+
+          for (const variant of variants) {
+            const key = variant.name.toLowerCase();
+            if (existingNames.has(key) || seenNewNames.has(key)) {
+              throw new Error("The size / measurement '" + variant.name + "' is already registered for this product.");
+            }
+            seenNewNames.add(key);
+          }
+
+          // Reclassify existing un-sized stock into the sizes the owner enters.
+          // This preserves total stock: only quantities beyond un-sized stock are added as new stock.
+          const unassignedBatches = (await db.stockBatches
+            .where("productId").equals(product.id).toArray())
+            .filter(batch => !batch.variantId && !String(batch.productSize || batch.size || "").trim() && Number(batch.quantityRemaining || 0) > 0)
+            .sort((a, b) => String(a.purchaseDate || "").localeCompare(String(b.purchaseDate || "")) || Number(a.id) - Number(b.id));
+
+          let additionalStock = 0;
+          await db.products.update(product.id, {
+            name: form.name.trim(),
+            category: form.category.trim(),
+            sku: form.sku.trim(),
+            buyingPrice: buying,
+            sellingPrice: selling,
+            updatedAt: now
+          });
+
+          for (const variant of variants) {
+            const variantId = await db.productVariants.add({
+              productId: product.id,
+              name: variant.name,
+              quantity: variant.quantity,
+              createdAt: now,
+              updatedAt: now
+            });
+
+            let quantityToAssign = variant.quantity;
+            for (const sourceBatch of unassignedBatches) {
+              if (quantityToAssign <= 0) break;
+              const sourceRemaining = Number(sourceBatch.quantityRemaining || 0);
+              if (sourceRemaining <= 0) continue;
+              const assigned = Math.min(quantityToAssign, sourceRemaining);
+
+              await db.stockBatches.update(sourceBatch.id, {
+                quantityRemaining: sourceRemaining - assigned
+              });
+              sourceBatch.quantityRemaining = sourceRemaining - assigned;
+
+              await db.stockBatches.add({
+                ...sourceBatch,
+                id: undefined,
+                variantId,
+                productSize: variant.name,
+                quantityReceived: assigned,
+                quantityRemaining: assigned,
+                reclassifiedFromBatchId: sourceBatch.id,
+                batchType: "Reclassified stock"
+              });
+              quantityToAssign -= assigned;
+            }
+
+            if (quantityToAssign > 0) {
+              additionalStock += quantityToAssign;
+              await db.stockBatches.add({
+                productId: product.id,
+                variantId,
+                productSize: variant.name,
+                purchaseId: null,
+                supplierName: "New opening stock",
+                quantityReceived: quantityToAssign,
+                quantityRemaining: quantityToAssign,
+                unitCost: buying,
+                purchaseDate: today(),
+                createdAt: now,
+                receivedAt: now,
+                location: "Main Shop",
+                batchType: "Opening stock"
+              });
+            }
+          }
+
+          if (additionalStock > 0) {
+            await db.products.update(product.id, {
+              quantity: Number(product.quantity || 0) + additionalStock
+            });
+          }
         });
 
         setEditingProductId(null);
-        setSuccess("Product details updated. Stock history preserved.");
+        setSuccess(variants.length
+          ? "Product updated and new size / measurement stock added. Existing stock and sales history preserved."
+          : "Product details updated. Existing sizes, stock and sales history preserved.");
       } else {
         await db.transaction("rw", db.products, db.stockBatches, db.productVariants, async () => {
           const now = new Date().toISOString();
@@ -612,6 +765,7 @@ function App() {
   }
 function startEditProduct(product) {
     setEditingProductId(product.id);
+    setVariantRows([{ name: "", quantity: "" }]);
     setForm({
       name: product.name || "",
       category: product.category || "",
@@ -690,14 +844,73 @@ function startEditProduct(product) {
     setDeleteEmail("");
     setDeletePassword("");
   }
-  async function restoreProduct(id) {
+  function openRestoreProduct(id) {
+    setPendingRestoreId(id);
+    setDeleteEmail("");
+    setDeletePassword("");
+    setError("");
+    setSuccess("");
+  }
+
+  function openPermanentDeleteProduct(id) {
+    setPendingPermanentDeleteId(id);
+    setDeleteEmail("");
+    setDeletePassword("");
+    setError("");
+    setSuccess("");
+  }
+
+  function cancelTrashAction() {
+    if (deleteBusy) return;
+    setPendingRestoreId(null);
+    setPendingPermanentDeleteId(null);
+    setDeleteEmail("");
+    setDeletePassword("");
+  }
+
+  async function confirmTrashAction(event) {
+    event.preventDefault();
+
+    if ((pendingRestoreId === null && pendingPermanentDeleteId === null) || deleteBusy) return;
+
+    if (!navigator.onLine || cloudStatus !== "online") {
+      setError("Internet connection is required for owner verification.");
+      return;
+    }
+
+    setDeleteBusy(true);
+    setError("");
+
     try {
-      await db.products.update(id, { deletedAt: null });
-      setSuccess("Product restored successfully. Stock and sales history preserved.");
-      setError("");
+      const { data: authData, error: authError } =
+        await supabase.auth.signInWithPassword({
+          email: deleteEmail.trim(),
+          password: deletePassword
+        });
+
+      if (authError) throw new Error("Owner email or password is incorrect.");
+
+      if (authData.user?.email?.toLowerCase() !== "friendnew@gmail.com") {
+        throw new Error("Only the registered business owner can perform this action.");
+      }
+
+      if (pendingRestoreId !== null) {
+        await db.products.update(pendingRestoreId, { deletedAt: null });
+        setSuccess("Product restored successfully. Its stock and sales history are preserved.");
+      } else {
+        await deleteProductAndStockWithSync(pendingPermanentDeleteId);
+        setSuccess("Product and its associated stock were permanently deleted. Sales and financial history were preserved.");
+      }
+
+      setPendingRestoreId(null);
+      setPendingPermanentDeleteId(null);
+      setDeleteEmail("");
+      setDeletePassword("");
       await loadData();
     } catch (err) {
-      setError("Could not restore product: " + err.message);
+      setError(err.message || "The Trash action could not be completed.");
+    } finally {
+      setDeleteBusy(false);
     }
   }
   // CUSTOMERS
@@ -746,20 +959,74 @@ function startEditProduct(product) {
   function getShopStock(productId, location) {
     return stockBatches
       .filter(batch =>
-        batch.productId === productId &&
+        String(batch.productId) === String(productId) &&
         normalizeLocation(batch.location || "Main Shop") === normalizeLocation(location)
       )
       .reduce((sum, batch) => sum + Number(batch.quantityRemaining || 0), 0);
   }
+  // Live available quantity from remaining FIFO stock batches.
+  function getProductAvailableUnits(productId) {
+    return stockBatches
+      .filter(batch => String(batch.productId) === String(productId))
+      .reduce((sum, batch) =>
+        sum + Math.max(0, Number(batch.quantityRemaining) || 0), 0
+      );
+  }
 
+  // A batch can be linked by variantId (new records) or by its saved size
+  // (older records). Never count an unlabelled batch as a particular size.
+
+  function getBatchPurchase(batch, purchases = stockPurchases) {
+    return purchases.find(p => String(p.id) === String(batch.purchaseId));
+  }
+  function getBatchVariantId(batch, purchases = stockPurchases) {
+    const purchase = getBatchPurchase(batch, purchases);
+    return batch.variantId || purchase?.variantId || null;
+  }
+  function batchMatchesVariant(batch, variant, purchases = stockPurchases) {
+    if (!variant || String(batch.productId) !== String(variant.productId)) return false;
+    const purchase = getBatchPurchase(batch, purchases);
+    const savedVariantId = batch.variantId || purchase?.variantId || null;
+    const savedSize = batch.productSize || batch.size || purchase?.productSize || purchase?.size || "";
+    const variantsForProduct = productVariants.filter(
+      v => String(v.productId) === String(variant.productId)
+    );
+    if (savedVariantId && String(savedVariantId) === String(variant.id)) return true;
+    if (normalizeProductSize(savedSize)) {
+      return normalizeProductSize(savedSize) === normalizeProductSize(variant.name);
+    }
+    const idStillExists = savedVariantId &&
+      variantsForProduct.some(v => String(v.id) === String(savedVariantId));
+    if (idStillExists) return false;
+    return variantsForProduct.length === 1;
+  }
   function getVariantStock(variantId, location = null) {
+    const variant = productVariants.find(v => String(v.id) === String(variantId));
+    if (!variant) return 0;
     return stockBatches
       .filter(batch =>
-        String(batch.variantId) === String(variantId) &&
+        batchMatchesVariant(batch, variant) &&
         Number(batch.quantityRemaining || 0) > 0 &&
-        (location === null || normalizeLocation(batch.location || "Main Shop") === normalizeLocation(location))
+        (location === null ||
+          normalizeLocation(batch.location || 'Main Shop') === normalizeLocation(location))
       )
       .reduce((sum, batch) => sum + Number(batch.quantityRemaining || 0), 0);
+  }
+
+  // Display-only helper: show registered sizes consistently without changing stock data.
+  function getProductSizeLabel(productId) {
+    const sizes = productVariants
+      .filter(variant => String(variant.productId) === String(productId))
+      .map(variant => String(variant.name || "").trim())
+      .filter(Boolean);
+    return sizes.length ? sizes.join(", ") : "Size not specified";
+  }
+
+  function getSaleAvailableStock() {
+    if (!selectedProduct) return 0;
+    return selectedSaleVariant
+      ? getVariantStock(selectedSaleVariant.id, saleForm.location || "Main Shop")
+      : getShopStock(selectedProduct.id, saleForm.location || "Main Shop");
   }
 
   // SALES
@@ -772,7 +1039,7 @@ function startEditProduct(product) {
     ? productVariants.filter(v => String(v.productId) === String(selectedProduct.id))
     : [];
   const normalizeProductSize = value =>
-    String(value || "").toLowerCase().replace(/[×*]/g, "x").replace(/\s+/g, "");
+    String(value || "").toLowerCase().replace(/[\u00d7*/]/g, "x").replace(/\s+/g, "");
   const normalizedSaleSize = normalizeProductSize(saleForm.productSize);
   const selectedSaleVariant = selectedProductVariants.find(
     variant => normalizeProductSize(variant.name) === normalizedSaleSize
@@ -790,9 +1057,8 @@ function startEditProduct(product) {
     const batches = stockBatches
       .filter(b =>
         String(b.productId) === String(productId) &&
-        (selectedProductVariants.length
-          ? selectedSaleVariant && String(b.variantId) === String(selectedSaleVariant.id)
-          : !b.variantId) &&
+        normalizeLocation(b.location || "Main Shop") === normalizeLocation(saleForm.location || "Main Shop") &&
+        (selectedProductVariants.length ? Boolean(selectedSaleVariant && batchMatchesVariant(b, selectedSaleVariant)) : !getBatchVariantId(b)) &&
         Number(b.quantityRemaining || 0) > 0
       )
       .sort((a, b) =>
@@ -844,9 +1110,7 @@ function startEditProduct(product) {
     setSuccess("");
 
     if (!selectedProduct) return setError("This item is not registered in available stock. Select a product from the suggestions.");
-    if (!String(saleForm.productSize || "").trim())
-      return setError("Enter the actual size or measurement for this sale.");
-    if (selectedProductVariants.length && !selectedSaleVariant)
+if (selectedProductVariants.length && !selectedSaleVariant)
       return setError("This product has registered size-specific stock. Enter one of its exact registered sizes so the correct stock is deducted.");
     if (!Number.isInteger(saleQuantity) || saleQuantity <= 0)
       return setError("Enter a valid quantity.");
@@ -894,9 +1158,8 @@ function startEditProduct(product) {
 
           const availableBatches = batches
             .filter(b =>
-              (selectedProductVariants.length
-                ? selectedSaleVariant && String(b.variantId) === String(selectedSaleVariant.id)
-                : !b.variantId) &&
+              normalizeLocation(b.location || "Main Shop") === normalizeLocation(saleForm.location || "Main Shop") &&
+              (selectedProductVariants.length ? Boolean(selectedSaleVariant && batchMatchesVariant(b, selectedSaleVariant)) : !getBatchVariantId(b)) &&
               Number(b.quantityRemaining || 0) > 0
             )
             .sort((a, b) =>
@@ -1488,6 +1751,7 @@ function startEditProduct(product) {
             await db.stockBatches.add({
               productId: product.id,
               variantId: selectedPurchaseVariant?.id || null,
+              productSize: selectedPurchaseVariant?.name || "",
               purchaseId,
               supplierName: purchaseForm.supplierName.trim(),
               quantityReceived: quantity,
@@ -1619,6 +1883,8 @@ function startEditProduct(product) {
 
             await db.stockBatches.add({
               productId,
+              variantId: batch.variantId || null,
+              productSize: batch.productSize || batch.size || productVariants.find(v => String(v.id) === String(batch.variantId))?.name || "",
               purchaseId: batch.purchaseId || null,
               supplierName: batch.supplierName || "Transferred stock",
               quantityReceived: moved,
@@ -1701,9 +1967,10 @@ function startEditProduct(product) {
   const dailySalesValue = dailySalesRows.reduce(
     (sum, sale) => sum + Number(sale.total || 0), 0
   );
-  const dailyGrossProfit = dailySalesRows.reduce(
-    (sum, sale) => sum + Number(sale.grossProfit || 0), 0
-  );
+  const dailyGrossProfit = dailySalesRows.reduce((sum, sale) => {
+    const profit = getSaleGrossProfit(sale);
+    return sum + (profit === null ? 0 : profit);
+  }, 0);
   const dailyMoneyReceived = dailyPaymentRows.reduce(
     (sum, payment) => sum + Number(payment.amount || 0), 0
   );
@@ -1777,23 +2044,24 @@ function startEditProduct(product) {
   const totalProducts = products.length;
 
   const totalUnits = products.reduce(
-    (sum, p) => sum + Number(p.quantity || 0), 0
+    (sum, product) => sum + getProductAvailableUnits(product.id), 0
   );
 
   const inStockProducts = products.filter(
-    p => Number(p.quantity || 0) > 5
+    product => getProductAvailableUnits(product.id) > 5
   );
 
-  const lowStockProducts = products.filter(
-    p => Number(p.quantity || 0) > 0 && Number(p.quantity || 0) <= 5
-  );
+  const lowStockProducts = products.filter(product => {
+    const quantity = getProductAvailableUnits(product.id);
+    return quantity > 0 && quantity <= 5;
+  });
 
   const outOfStockProducts = products.filter(
-    p => Number(p.quantity || 0) <= 0
+    product => getProductAvailableUnits(product.id) <= 0
   );
 
   const filteredStockProducts = products.filter(p => {
-    const quantity = Number(p.quantity || 0);
+    const quantity = getProductAvailableUnits(p.id);
     const search = stockSearch.trim().toLowerCase();
 
     const matchesSearch =
@@ -1820,12 +2088,34 @@ function startEditProduct(product) {
     (sum, s) => sum + Number(s.total || 0), 0
   );
 
-  const totalProfit = sales.reduce(
-    (sum, s) => sum + Number(s.grossProfit || 0), 0
-  );
+  const totalProfit = sales.reduce((sum, sale) => {
+    const profit = getSaleGrossProfit(sale);
+    return sum + (profit === null ? 0 : profit);
+  }, 0);
+  const salesMissingCost = sales.filter(sale => getSaleGrossProfit(sale) === null).length;
 
   const totalOutstanding = sales.reduce(
     (sum, s) => sum + Number(s.balance || 0), 0
+  );
+  const salesHistoryFiltered = sales
+    .filter(sale => {
+      const date = String(sale.createdAt || "").slice(0, 10);
+      if (salesHistoryView === "today" && date !== today()) return false;
+      if (salesHistoryView === "daily" && date !== salesHistoryDate) return false;
+      if (salesHistoryView === "monthly" && !date.startsWith(salesHistoryMonth)) return false;
+
+      const term = salesHistorySearch.trim().toLowerCase();
+      if (!term) return true;
+      return [sale.receiptNumber, sale.productName, sale.customerName]
+        .some(value => String(value || "").toLowerCase().includes(term));
+    })
+    .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+
+  const salesHistoryPageSize = 20;
+  const salesHistoryPageCount = Math.max(1, Math.ceil(salesHistoryFiltered.length / salesHistoryPageSize));
+  const salesHistoryPageRows = salesHistoryFiltered.slice(
+    (salesHistoryPage - 1) * salesHistoryPageSize,
+    salesHistoryPage * salesHistoryPageSize
   );
 
   const totalReceived = sales.reduce(
@@ -1890,9 +2180,11 @@ function startEditProduct(product) {
   const reportReceived = reportPayments.reduce(
     (sum, p) => sum + Number(p.amount || 0), 0
   );
-  const reportGrossProfit = reportSales.reduce(
-    (sum, s) => sum + Number(s.grossProfit || 0), 0
-  );
+  const reportGrossProfit = reportSales.reduce((sum, sale) => {
+    const profit = getSaleGrossProfit(sale);
+    return sum + (profit === null ? 0 : profit);
+  }, 0);
+  const reportSalesMissingCost = reportSales.filter(sale => getSaleGrossProfit(sale) === null).length;
   const reportExpenseTotal = reportExpenses.reduce(
     (sum, e) => sum + Number(e.amount || 0), 0
   );
@@ -1930,9 +2222,47 @@ function startEditProduct(product) {
       return groups;
     }, {})
   ).sort((a, b) => b.quantity - a.quantity);
+  // REPORT GRAPH DATA: calculated from existing business records.
+  const reportSalesTrend = Object.values(
+    reportSales.reduce((groups, sale) => {
+      const date = String(sale.createdAt || "").slice(0, 10) || "Unknown";
+      if (!groups[date]) groups[date] = { date, sales: 0, profit: 0 };
+
+      groups[date].sales += Number(sale.total || 0);
+
+      const profit = getSaleGrossProfit(sale);
+      if (profit !== null) groups[date].profit += profit;
+
+      return groups;
+    }, {})
+  ).sort((a, b) => a.date.localeCompare(b.date));
+
+  const reportFinancialChart = [
+    { name: "Sales", amount: reportSalesTotal },
+    { name: "Received", amount: reportReceived },
+    { name: "Expenses", amount: reportExpenseTotal },
+    { name: "Gross profit", amount: reportGrossProfit },
+    { name: "Net profit", amount: reportNetProfit }
+  ];
+
+  const reportPaymentChart = reportPaymentMethods.map(item => ({
+    name: item.method,
+    value: item.amount
+  }));
+
+  const reportProductChart = reportBestSellers.slice(0, 8).map(item => ({
+    name: item.name,
+    units: item.quantity,
+    sales: item.total
+  }));
+
+  const reportStockChart = [
+    { name: "Stock purchased", units: reportStockInUnits },
+    { name: "Stock sold", units: reportStockSoldUnits }
+  ];
   function navigate(page) {
     setActivePage(page);
-    if (page === "Sales") setSaleFormOpen(true);
+
     setError("");
     setSuccess("");
     setSelectedReceipt(null);
@@ -1956,36 +2286,197 @@ function startEditProduct(product) {
 
   // Value only the quantity recorded as currently available for this product.
   function getProductStockValue(productId) {
-    const product = products.find(p => p.id === productId);
-    if (!product) return 0;
-
-    let quantityToValue = Math.max(0, Number(product.quantity || 0));
-    let value = 0;
-
-    const batches = stockBatches
-      .filter(b => b.productId === productId && Number(b.quantityRemaining || 0) > 0)
-      .slice()
-      .sort((a, b) =>
-        String(a.purchaseDate || "").localeCompare(String(b.purchaseDate || "")) ||
-        Number(a.id || 0) - Number(b.id || 0)
+    return stockBatches
+      .filter(batch =>
+        String(batch.productId) === String(productId) &&
+        Number(batch.quantityRemaining || 0) > 0
+      )
+      .reduce((total, batch) =>
+        total + Number(batch.quantityRemaining || 0) * Number(batch.unitCost || 0), 0
       );
-
-    for (const batch of batches) {
-      if (quantityToValue <= 0) break;
-
-      const quantity = Math.min(
-        quantityToValue,
-        Number(batch.quantityRemaining || 0)
-      );
-
-      value += quantity * Number(batch.unitCost || 0);
-      quantityToValue -= quantity;
-    }
-
-    return value;
   }
+
+  // Prefer the actual cost saved on each sale. Do not invent profit for
+  // historical sales that have no recorded buying cost.
+  function getSaleGrossProfit(sale) {
+    if (sale.grossProfit !== undefined && sale.grossProfit !== null && Number.isFinite(Number(sale.grossProfit))) {
+      return Number(sale.grossProfit);
+    }
+    if (sale.costOfGoods !== undefined && sale.costOfGoods !== null && Number.isFinite(Number(sale.costOfGoods))) {
+      return Number(sale.total || 0) - Number(sale.costOfGoods);
+    }
+    if (Array.isArray(sale.stockAllocations) && sale.stockAllocations.length) {
+      const cost = sale.stockAllocations.reduce((sum, allocation) =>
+        sum + Number(allocation.quantity || 0) * Number(allocation.unitCost || 0), 0
+      );
+      return Number(sale.total || 0) - cost;
+    }
+    if (sale.buyingPrice !== undefined && sale.buyingPrice !== null && Number.isFinite(Number(sale.buyingPrice)) && Number(sale.buyingPrice) > 0) {
+      return Number(sale.total || 0) - Number(sale.buyingPrice) * Number(sale.quantity || 0);
+    }
+    return null;
+  }
+  const stockReportStart = stockReportMode === "monthly"
+    ? `${stockReportMonth}-01`
+    : stockReportDate;
+
+  const stockReportEnd = (() => {
+    if (stockReportMode !== "monthly") return stockReportDate;
+    const [year, month] = stockReportMonth.split("-").map(Number);
+    const lastDay = new Date(year, month, 0).getDate();
+    return `${stockReportMonth}-${String(lastDay).padStart(2, "0")}`;
+  })();
+
+  const stockReportDateOf = (record, field) =>
+    String(record?.[field] || record?.createdAt || "").slice(0, 10);
+
+  const stockReportRows = products
+    .filter(product =>
+      stockReportProduct === "all" ||
+      String(product.id) === String(stockReportProduct)
+    )
+    .map(product => {
+      const sameProduct = record =>
+        String(record?.productId ?? record?.product?.id ?? "") === String(product.id);
+
+      const sameLocation = value =>
+        String(value || "Main Shop").trim().toLowerCase() ===
+        String(stockReportLocation || "Main Shop").trim().toLowerCase();
+
+      const purchases = stockPurchases.filter(record =>
+        sameProduct(record) && sameLocation(record.location)
+      );
+
+      const productSales = sales.filter(record =>
+        sameProduct(record) && sameLocation(record.location)
+      );
+
+      const transfers = stockTransfers.filter(sameProduct);
+
+      // Count only genuine opening-stock additions.
+      // Transfers and reclassified batches are excluded.
+      const openingStockBatches = stockBatches.filter(batch =>
+        sameProduct(batch) &&
+        sameLocation(batch.location) &&
+        String(batch.batchType || "").toLowerCase() === "opening stock"
+      );
+
+      const transferDateOf = record =>
+        String(record.transferDate || record.createdAt || "").slice(0, 10);
+
+      const openingStockDateOf = batch =>
+        String(batch.createdAt || "").slice(0, 10);
+
+      const inPeriod = date =>
+        Boolean(date) && date >= stockReportStart && date <= stockReportEnd;
+
+      const onOrAfterStart = date =>
+        Boolean(date) && date >= stockReportStart;
+
+      const sumQuantity = records =>
+        records.reduce((sum, record) =>
+          sum + Math.max(0, Number(record.quantity) || 0), 0
+        );
+
+      const sumOpeningStock = batches =>
+        batches.reduce((sum, batch) =>
+          sum + Math.max(0, Number(batch.quantityReceived) || 0), 0
+        );
+
+      const purchasesAfterStart = sumQuantity(
+        purchases.filter(record =>
+          onOrAfterStart(stockReportDateOf(record, "purchaseDate"))
+        )
+      );
+
+      const openingStockAfterStart = sumOpeningStock(
+        openingStockBatches.filter(batch =>
+          onOrAfterStart(openingStockDateOf(batch))
+        )
+      );
+
+      const salesAfterStart = sumQuantity(
+        productSales.filter(record =>
+          onOrAfterStart(stockReportDateOf(record, "createdAt"))
+        )
+      );
+
+      const transfersInAfterStart = sumQuantity(
+        transfers.filter(record =>
+          sameLocation(record.toLocation) &&
+          onOrAfterStart(transferDateOf(record))
+        )
+      );
+
+      const transfersOutAfterStart = sumQuantity(
+        transfers.filter(record =>
+          sameLocation(record.fromLocation) &&
+          onOrAfterStart(transferDateOf(record))
+        )
+      );
+
+      const openingStockReceived = sumOpeningStock(
+        openingStockBatches.filter(batch =>
+          inPeriod(openingStockDateOf(batch))
+        )
+      );
+
+      const purchased = sumQuantity(
+        purchases.filter(record =>
+          inPeriod(stockReportDateOf(record, "purchaseDate"))
+        )
+      );
+
+      const received = purchased + openingStockReceived;
+
+      const sold = sumQuantity(
+        productSales.filter(record =>
+          inPeriod(stockReportDateOf(record, "createdAt"))
+        )
+      );
+
+      const transferIn = sumQuantity(
+        transfers.filter(record =>
+          sameLocation(record.toLocation) &&
+          inPeriod(transferDateOf(record))
+        )
+      );
+
+      const transferOut = sumQuantity(
+        transfers.filter(record =>
+          sameLocation(record.fromLocation) &&
+          inPeriod(transferDateOf(record))
+        )
+      );
+
+      const current = getShopStock(product.id, stockReportLocation);
+
+      const opening = current
+        - purchasesAfterStart
+        - openingStockAfterStart
+        + salesAfterStart
+        - transfersInAfterStart
+        + transfersOutAfterStart;
+
+      const closing = opening
+        + received
+        - sold
+        + transferIn
+        - transferOut;
+
+      return {
+        ...product,
+        opening,
+        received,
+        sold,
+        transferIn,
+        transferOut,
+        closing,
+        current
+      };
+    });
   if (!authChecked) {
-    return <div className="welcome-screen"><p>Checking sign-inΓÇª</p></div>;
+    return <div className="welcome-screen"><p>Checking sign-in...</p></div>;
   }
 
   if (!hasEntered) {
@@ -2000,10 +2491,10 @@ function startEditProduct(product) {
             Manage your sales, stock, customers, expenses and finances in one place.
           </p>
           <div className="welcome-features">
-            <div>Γ£ô Sales and receipts</div>
-            <div>Γ£ô Stock and inventory</div>
-            <div>Γ£ô Expenses and banking</div>
-            <div>Γ£ô Business reports</div>
+            <div>Sales and receipts</div>
+            <div>Stock and inventory</div>
+            <div>Expenses and banking</div>
+            <div>Business reports</div>
           </div>
           <button
             className="welcome-start-button"
@@ -2012,7 +2503,7 @@ function startEditProduct(product) {
               setHasEntered(true);
             }}
           >
-            Get Started ΓåÆ
+            Get Started
           </button>
           <p className="welcome-footer">Your business. Your control.</p>
         </div>
@@ -2048,7 +2539,7 @@ function startEditProduct(product) {
             <input type="password" placeholder="Password" required
               value={authPassword} onChange={e => setAuthPassword(e.target.value)} />
             <button className="welcome-start-button" disabled={authBusy}>
-              {authBusy ? "Signing inΓÇª" : "Sign In ΓåÆ"}
+              {authBusy ? "Signing in..." : "Sign In"}
             </button>
             {error && <p className="error-message">{error}</p>}
           </form>
@@ -2204,7 +2695,14 @@ function startEditProduct(product) {
                   <h2>Product Management</h2>
                   <p className="muted">Register and manage products.</p>
                 </div>
-                <button className="primary-button" onClick={() => setShowForm(!showForm)}>
+                <button className="primary-button" onClick={() => {
+                  setEditingProductId(null);
+                  setVariantRows([{ name: "", quantity: "" }]);
+                  setForm({ name: "", category: "", sku: "", buyingPrice: "", sellingPrice: "", quantity: "" });
+                  setShowForm(!showForm);
+                  setError("");
+                  setSuccess("");
+                }}>
                   <Plus size={18} /> Add Product
                 </button>
               </div>
@@ -2223,16 +2721,29 @@ function startEditProduct(product) {
                     )}
                   </div>
 
-                  {editingProductId === null && (
-  <div className="variant-section">
+                  <div className="variant-section">
     <h4>Product sizes / measurements</h4>
-    <p className="muted">Add every size customers can choose. Stock is recorded separately for each size.</p>
+    <p className="muted">Enter the real sizes for this product. When editing an existing product, quantities entered here are assigned from its existing un-sized stock first; only any extra quantity is added as new stock. Existing sales history is preserved.</p>
+    {editingProductId !== null && (() => {
+      const currentVariants = productVariants.filter(v => String(v.productId) === String(editingProductId));
+      return (
+        <div style={{ marginBottom: 12 }}>
+          <strong>Already registered sizes:</strong>
+          {currentVariants.length ? currentVariants.map(v => (
+            <span key={v.id} style={{ display: "inline-flex", gap: 6, alignItems: "center", margin: "4px 6px 4px 0", padding: "5px 9px", borderRadius: 16, background: "#eef2ff", color: "#243b83", fontSize: 12, fontWeight: 600 }}>
+              {v.name} <span style={{ color: "#475569", fontWeight: 500 }}>({getVariantStock(v.id)} in stock)</span>
+            </span>
+          )) : <span className="muted"> No sizes registered yet.</span>}
+        </div>
+      );
+    })()}
+    <strong>{editingProductId !== null ? "Add more sizes / measurements" : "Enter sizes / measurements"}</strong>
     {variantRows.map((row, index) => (
       <div className="form-grid" key={index}>
         <label>Size or measurement
           <input value={row.name} placeholder="e.g. 4x6" onChange={e => setVariantRows(rows => rows.map((item, i) => i === index ? { ...item, name: e.target.value } : item))} />
         </label>
-        <label>Opening stock quantity
+        <label>{editingProductId !== null ? "Quantity to assign to this size" : "Opening stock quantity"}
           <input type="number" min="0" step="1" value={row.quantity} onChange={e => setVariantRows(rows => rows.map((item, i) => i === index ? { ...item, quantity: e.target.value } : item))} />
         </label>
         {variantRows.length > 1 && (
@@ -2242,7 +2753,6 @@ function startEditProduct(product) {
     ))}
     <button type="button" className="secondary-button" onClick={() => setVariantRows(rows => [...rows, { name: "", quantity: "" }])}>+ Add another size</button>
   </div>
-)}
 <div className="form-actions">
                     <button type="button" className="secondary-button" onClick={() => setShowForm(false)}>Cancel</button>
                     <button className="primary-button">{editingProductId !== null ? "Update Product" : "Save Product"}</button>
@@ -2260,28 +2770,40 @@ function startEditProduct(product) {
                   <table>
                     <thead>
                       <tr>
+                        <th>No.</th>
                         <th>Product</th>
                         <th>Sizes / measurements</th>
-                        <th>Buying price</th>
-                        <th>Quantity</th>
+                        
+                        <th>Available Stock</th>
                         <th>Action</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {products.map(p => (
+                      {products.map((p, index) => (
                         <tr key={p.id}>
-                          <td><strong>{p.name}</strong><small>{p.category}</small></td>
+                          <td>{index + 1}</td>
+                          <td><strong>{p.name}</strong><small>{p.category || "Uncategorized"}</small><small style={{ display: "block" }}>Size: {getProductSizeLabel(p.id)}</small></td>
                           <td>
                             {productVariants.filter(v => String(v.productId) === String(p.id)).length > 0
                               ? productVariants.filter(v => String(v.productId) === String(p.id)).map(v => (
                                   <span key={v.id} style={{ display: "inline-flex", gap: 6, alignItems: "center", margin: "2px 6px 2px 0", padding: "5px 9px", borderRadius: 16, background: "#eef2ff", color: "#243b83", fontSize: 12, fontWeight: 600 }}>
-                                    {v.name} <span style={{ color: "#475569", fontWeight: 500 }}>({getVariantStock(v.id)} in stock)</span>
+                                    {v.name}
                                   </span>
                                 ))
                               : <span className="muted">No sizes configured</span>}
                           </td>
-                          <td>{money(p.buyingPrice)}</td>
-                          <td>{p.quantity}</td>
+                          
+                          <td>
+                            {(() => {
+                              const variants = productVariants.filter(
+                                v => String(v.productId) === String(p.id)
+                              );
+                              const available = variants.length
+                                ? getShopStock(p.id, "Main Shop")
+                                : Number(p.quantity || 0);
+                              return <strong>{available.toLocaleString()}</strong>;
+                            })()}
+                          </td>
                           <td>
                             <button className="secondary-button" onClick={() => startEditProduct(p)}>
                               Edit
@@ -2312,10 +2834,10 @@ function startEditProduct(product) {
                     <tbody>
                       {trashedProducts.map(p => (
                         <tr key={p.id}>
-                          <td><strong>{p.name}</strong><small>{p.category}</small></td>
+                          <td><strong>{p.name}</strong><small>{p.category || "Uncategorized"}</small><small style={{ display: "block" }}>Size: {getProductSizeLabel(p.id)}</small></td>
                           <td>{String(p.deletedAt || "").slice(0, 10)}</td>
                           <td>{p.quantity}</td>
-                          <td><button className="secondary-button" onClick={() => restoreProduct(p.id)}>Restore</button></td>
+                          <td><button className="secondary-button" onClick={() => openRestoreProduct(p.id)}>Restore</button> <button className="delete-button" onClick={() => openPermanentDeleteProduct(p.id)}>Permanently Delete</button></td>
                         </tr>
                       ))}
                     </tbody>
@@ -2351,103 +2873,159 @@ function startEditProduct(product) {
                     </label>
 
                     <label>Product *
-  <input
-    list="smartbiz-sale-products"
-    value={saleProductSearch}
-    placeholder="Search and select a product..."
-    autoComplete="off"
-    onChange={e => {
-      const searchValue = e.target.value;
-      const location = saleForm.location || "Main Shop";
+                      <input
+                        type="text"
+                        value={saleProductSearch}
+                        onChange={e => setSaleProductSearch(e.target.value)}
+                        placeholder="Search product by name or size..."
+                        style={{ marginBottom: "8px" }}
+                      />
 
-      const match = products.find(p => {
-        const totalAvailable = getShopStock(p.id, location);
-        const sizes = productVariants
-          .filter(v => String(v.productId) === String(p.id))
-          .map(v => ({
-            name: String(v.name || "").trim(),
-            available: getVariantStock(v.id, location)
-          }))
-          .filter(v => v.name && v.available > 0);
+                      <select
+                        value={saleForm.productId ? (() => {
+                          const selectedVariant = selectedProductVariants.find(
+                            variant => String(variant.name || "").trim().toLowerCase() ===
+                              String(saleForm.productSize || "").trim().toLowerCase()
+                          );
+                          return selectedVariant
+                            ? `variant:${saleForm.productId}:${selectedVariant.id}`
+                            : `product:${saleForm.productId}`;
+                        })() : ""}
+                        onChange={e => {
+                          const selectedValue = e.target.value;
 
-        const sizeText = sizes.length
-          ? ` — Sizes: ${sizes.map(v => `${v.name} (${v.available} remaining)`).join(", ")}`
-          : "";
+                          if (!selectedValue) {
+                            setSaleForm(current => ({
+                              ...current,
+                              productId: "",
+                              productSize: "",
+                              quantity: "1"
+                            }));
+                          } else {
+                            const [kind, productId, variantId] = selectedValue.split(":");
+                            const variant = kind === "variant"
+                              ? productVariants.find(v => String(v.id) === String(variantId))
+                              : null;
 
-        const optionValue = `${p.name} — ${totalAvailable} remaining${sizeText}`;
-        return totalAvailable > 0 &&
-          optionValue.toLowerCase() === searchValue.trim().toLowerCase();
-      });
+                            setSaleForm(current => ({
+                              ...current,
+                              productId,
+                              productSize: variant ? String(variant.name || "").trim() : "",
+                              quantity: "1"
+                            }));
+                          }
 
-      setSaleProductSearch(searchValue);
-      setSaleForm(current => ({
-        ...current,
-        productId: match ? String(match.id) : "",
-        productSize: ""
-      }));
-      setError("");
-    }}
-    required
-  />
-  <datalist id="smartbiz-sale-products">
-    {products
-      .filter(p => getShopStock(p.id, saleForm.location || "Main Shop") > 0)
-      .map(p => {
-        const location = saleForm.location || "Main Shop";
-        const totalAvailable = getShopStock(p.id, location);
+                          setSaleProductSearch("");
+                          setError("");
+                        }}
+                        required
+                      >
+                        <option value="">Choose a product and size</option>
+                        {products
+                          .filter(product => {
+                            const search = saleProductSearch.trim().toLowerCase();
+                            if (!search) return true;
 
-        const sizes = productVariants
-          .filter(v => String(v.productId) === String(p.id))
-          .map(v => ({
-            name: String(v.name || "").trim(),
-            available: getVariantStock(v.id, location)
-          }))
-          .filter(v => v.name && v.available > 0);
+                            const productMatches =
+                              String(getDisplayProductName(product) || "")
+                                .toLowerCase().includes(search);
 
-        const sizeText = sizes.length
-          ? ` — Sizes: ${sizes.map(v => `${v.name} (${v.available} remaining)`).join(", ")}`
-          : "";
+                            const sizeMatches = productVariants.some(variant =>
+                              String(variant.productId) === String(product.id) &&
+                              String(variant.name || "").toLowerCase().includes(search)
+                            );
 
-        return (
-          <option
-            key={p.id}
-            value={`${p.name} — ${totalAvailable} remaining${sizeText}`}
-          />
-        );
-      })}
-  </datalist>
-</label>
+                            return productMatches || sizeMatches;
+                          })
+                          .map(product => {
+                            const location = saleForm.location || "Main Shop";
+                            const sizes = productVariants.filter(
+                              variant => String(variant.productId) === String(product.id)
+                            );
 
-                    <label>Size / Measurement {selectedProductVariants.length > 0 ? "*" : "(optional)"}
-                      {selectedProductVariants.length > 0 ? (
-                        <select
-                          value={saleForm.productSize}
-                          onChange={e => setSaleForm(current => ({ ...current, productSize: e.target.value }))}
-                          required
-                        >
-                          <option value="">Choose product size</option>
-                          {selectedProductVariants.filter(variant => getVariantStock(variant.id, saleForm.location || "Main Shop") > 0).map(variant => {
-                            const available = getVariantStock(variant.id, saleForm.location || "Main Shop");
+                            if (sizes.length > 0) {
+                              return (
+                                <optgroup
+                                  key={`product-group-${product.id}`}
+                                  label={getDisplayProductName(product)}
+                                >
+                                  {sizes.map(variant => {
+                                    const available = getVariantStock(variant.id, location);
+                                    return (
+                                      <option
+                                        key={`variant-${variant.id}`}
+                                        value={`variant:${product.id}:${variant.id}`}
+                                        disabled={available <= 0}
+                                      >
+                                        {variant.name} — {available > 0 ? `${available} available` : "No available — Product not available"}
+                                      </option>
+                                    );
+                                  })}
+                                </optgroup>
+                              );
+                            }
+
+                            const available = getShopStock(product.id, location);
+
                             return (
-                              <option key={variant.id} value={variant.name} >
-                                {variant.name} ΓÇö {available} available
+                              <option
+                                key={`product-${product.id}`}
+                                value={`product:${product.id}`}
+                                disabled={available <= 0}
+                              >
+                                {getDisplayProductName(product)} — {available > 0 ? `${available} available` : "No available — Product not available"}
                               </option>
                             );
                           })}
-                        </select>
-                      ) : (
-                        <input
-                          type="text"
-                          value={saleForm.productSize}
-                          onChange={e => setSaleForm(current => ({ ...current, productSize: e.target.value }))}
-                          placeholder="e.g. 4x6, 5x6, 6x6"
-                          autoComplete="off"
-                        />
+                      </select>
+
+                      {products.length === 0 && (
+                        <small className="muted" style={{ display: "block", marginTop: "8px" }}>
+                          No registered products found. Add a product first.
+                        </small>
                       )}
-                      {selectedProductVariants.length > 0 && (
-                        <small className="muted">Choose the exact size. Only stock for that size will be deducted.</small>
+
+                      {products.length > 0 && !products.some(product => {
+                        const location = saleForm.location || "Main Shop";
+                        const variants = productVariants.filter(
+                          variant => String(variant.productId) === String(product.id)
+                        );
+                        return variants.length > 0
+                          ? variants.some(variant => getVariantStock(variant.id, location) > 0)
+                          : getShopStock(product.id, location) > 0;
+                      }) && (
+                        <small className="muted" style={{ display: "block", marginTop: "8px" }}>
+                          Products are registered, but no stock is currently available at this shop.
+                        </small>
+                      )}
+
+                      {saleProductSearch.trim() && !products.some(product => {
+                        const search = saleProductSearch.trim().toLowerCase();
+                        return String(getDisplayProductName(product) || "").toLowerCase().includes(search) ||
+                          productVariants.some(variant =>
+                            String(variant.productId) === String(product.id) &&
+                            String(variant.name || "").toLowerCase().includes(search)
+                          );
+                      }) && (
+                        <small className="muted" style={{ display: "block", marginTop: "8px" }}>
+                          No matching product found.
+                        </small>
+                      )}
+
+                      {selectedProduct && (
+                        <small className="muted" style={{ display: "block", marginTop: "5px" }}>
+                          {selectedProduct.name}
+                          {selectedSaleVariant ? ` — Size: ${selectedSaleVariant.name}` : selectedProductVariants.length ? " — Choose a size" : ""}
+                          {" | "}
+                          {selectedProductVariants.length > 0 && !selectedSaleVariant
+                            ? "Choose a size to see its remaining stock"
+                            : getSaleAvailableStock() > 0
+                              ? `${getSaleAvailableStock()} remaining at ${saleForm.location || "Main Shop"}`
+                              : "No available — Product not available"}
+                        </small>
                       )}
                     </label>
+
 
                     <label>Quantity *
                       <input type="number" min="1" step="1" value={saleForm.quantity}
@@ -2456,6 +3034,12 @@ function startEditProduct(product) {
 
                     <label>Unit selling price (UGX)
                       <input
+  onMouseDown={() => {
+    const active = document.activeElement;
+    if (active && active.tagName === "SELECT") {
+      active.blur();
+    }
+  }}
   type="number"
   min="1"
   step="1"
@@ -2470,12 +3054,12 @@ function startEditProduct(product) {
                       <small className="muted">Enter your selling price. Selecting a product will not change it.</small>
                     </label>
 
-                    <label>Customer name
+                    <label>Customer name (optional)
                       <input value={saleForm.customerName}
                         onChange={e => setSaleForm({ ...saleForm, customerName: e.target.value })} />
                     </label>
 
-                    <label>Customer phone
+                    <label>Customer phone (optional)
                       <input value={saleForm.customerPhone}
                         onChange={e => setSaleForm({ ...saleForm, customerPhone: e.target.value })} />
                     </label>
@@ -2488,9 +3072,9 @@ function startEditProduct(product) {
                           amountPaid: e.target.value === "Cash Sale" ? "" : saleForm.amountPaid,
                           financialAccountId: ""
                         })} required>
-                        <option value="Cash Sale">Cash Sale ΓÇö paid in full</option>
-                        <option value="Credit Sale">Credit Sale ΓÇö pay later</option>
-                        <option value="Layaway">Layaway ΓÇö reserve until fully paid</option>
+                        <option value="Cash Sale">Cash</option>
+                        <option value="Credit Sale">Credit</option>
+                        <option value="Layaway">Layaway</option>
                       </select>
                     </label>
 
@@ -2539,32 +3123,32 @@ function startEditProduct(product) {
                   </div>
 
                   <div className="sale-summary">
-                    <div><span>Quantity ├ù unit price</span><strong>{saleQuantity} ├ù {money(Number(saleForm.sellingPrice) || 0)}</strong></div>
+                    <div><span>Quantity x unit price</span><strong>{saleQuantity} x {money(Number(saleForm.sellingPrice) || 0)}</strong></div>
                     <div><span>Total sale (calculated)</span><strong>{money(saleTotal)}</strong></div>
-                    <div><span>{fifoPreview.costKnown && fifoPreview.available ? "FIFO buying cost" : "Estimated buying cost"}</span><strong>{money(previewBuyingCost)}</strong></div>
-                    <div><span>Expected gross profit / loss</span><strong className={saleProfit < 0 ? "debt" : "profit"}>{money(saleProfit)}</strong></div>
+                    <div><span>{fifoPreview.costKnown && fifoPreview.available ? "Actual FIFO buying cost" : "Buying cost (not verified)"}</span><strong>{money(previewBuyingCost)}</strong></div>
+                    <div><span>Expected gross profit / loss {fifoPreview.costKnown && fifoPreview.available ? "" : "(estimate only)"}</span><strong className={saleProfit < 0 ? "debt" : "profit"}>{money(saleProfit)}</strong></div>
                     <div><span>Amount paid</span><strong>{money(amountPaid)}</strong></div>
                     <div><span>Customer balance</span><strong>{money(remainingBalance)}</strong></div>
                   </div>
 
-                  {selectedProduct && !fifoPreview.available && (
-                    <p className="error-message">There is not enough stock in the selected shop for this sale.</p>
-                  )}
+                  
 
                   <div className="form-actions">
                     <button type="button" className="secondary-button"
                       onClick={() => { setSaleForm(emptySale); setSaleProductSearch(""); setError(""); }}>
                       Clear Form
                     </button>
-                    <button className="primary-button" disabled={!selectedProduct || !fifoPreview.available}>
+                    <button type="submit" className="primary-button" disabled={!selectedProduct}>
                       <ShoppingCart size={18} /> Save Transaction
                     </button>
                   </div>
                 </form>
               ) : (
-                <div className="welcome-card">
-                  <h3>Sale recorded successfully</h3>
-                  <p>Your transaction has been saved. Start a fresh form for the next customer.</p>
+                <div className="welcome-card sale-success-card">
+                  <div style={{ fontSize: "42px", marginBottom: "12px" }}>✓</div>
+                  <h3>Sale saved successfully</h3>
+                  <p>{success || "Your transaction has been recorded."}</p>
+                  <p className="muted">Your stock and sales records have been updated.</p>
                   <button type="button" className="primary-button"
                     onClick={() => { setSaleForm(emptySale); setSaleProductSearch(""); setSaleFormOpen(true); setError(""); setSuccess(""); }}>
                     <Plus size={18} /> New Sale
@@ -2580,14 +3164,26 @@ function startEditProduct(product) {
               </div>
 
               <div className="table-card">
-                <h3>Sales History</h3>
+                <h3>Sales History</h3>                <p className="muted">Review your transactions by date or month.</p>
+                <div className="form-actions" style={{ flexWrap: "wrap", gap: "8px", marginBottom: "14px" }}>
+                  <button type="button" className={salesHistoryView === "today" ? "primary-button" : "secondary-button"} onClick={() => { setSalesHistoryView("today"); setSalesHistoryPage(1); }}>Today</button>
+                  <button type="button" className={salesHistoryView === "daily" ? "primary-button" : "secondary-button"} onClick={() => { setSalesHistoryView("daily"); setSalesHistoryPage(1); }}>Daily</button>
+                  <button type="button" className={salesHistoryView === "monthly" ? "primary-button" : "secondary-button"} onClick={() => { setSalesHistoryView("monthly"); setSalesHistoryPage(1); }}>Monthly</button>
+                  <button type="button" className={salesHistoryView === "all" ? "primary-button" : "secondary-button"} onClick={() => { setSalesHistoryView("all"); setSalesHistoryPage(1); }}>All History</button>
+                </div>
+                <div className="form-grid" style={{ marginBottom: "12px" }}>
+                  {salesHistoryView === "daily" && <label>Choose date<input type="date" value={salesHistoryDate} onChange={e => { setSalesHistoryDate(e.target.value); setSalesHistoryPage(1); }} /></label>}
+                  {salesHistoryView === "monthly" && <label>Choose month<input type="month" value={salesHistoryMonth} onChange={e => { setSalesHistoryMonth(e.target.value); setSalesHistoryPage(1); }} /></label>}
+                  <label>Search receipt, product or customer<input type="search" value={salesHistorySearch} placeholder="Search sales history..." onChange={e => { setSalesHistorySearch(e.target.value); setSalesHistoryPage(1); }} /></label>
+                </div>
+                <p className="muted">Showing {salesHistoryFiltered.length === 0 ? 0 : (salesHistoryPage - 1) * salesHistoryPageSize + 1}–{Math.min(salesHistoryPage * salesHistoryPageSize, salesHistoryFiltered.length)} of {salesHistoryFiltered.length} transactions</p>
                 <div className="table-scroll">
                   <table>
                     <thead>
                       <tr><th>Date</th><th>Receipt</th><th>Product</th><th>Size / Measurement</th><th>Customer</th><th>Shop</th><th>Qty</th><th>Unit price</th><th>Total</th><th>Paid</th><th>Balance</th></tr>
                     </thead>
                     <tbody>
-                      {sales.map(sale => (
+                      {salesHistoryPageRows.map(sale => (
                         <tr key={sale.id}>
                           <td>{String(sale.createdAt || "").slice(0, 10)}</td>
                           <td>{sale.receiptNumber || "ΓÇö"}</td>
@@ -2604,9 +3200,15 @@ function startEditProduct(product) {
                       ))}
                     </tbody>
                   </table>
-                  {sales.length === 0 && <p>No sales have been recorded yet.</p>}
+                  {salesHistoryFiltered.length === 0 && <p>No sales found for this selection.</p>}
                 </div>
-              </div>
+                              <div className="form-actions" style={{ justifyContent: "space-between", marginTop: "14px" }}>
+                  <span className="muted">Page {salesHistoryPage} of {salesHistoryPageCount}</span>
+                  <div className="form-actions">
+                    <button type="button" className="secondary-button" disabled={salesHistoryPage <= 1} onClick={() => setSalesHistoryPage(p => Math.max(1, p - 1))}>Previous</button>
+                    <button type="button" className="primary-button" disabled={salesHistoryPage >= salesHistoryPageCount} onClick={() => setSalesHistoryPage(p => Math.min(salesHistoryPageCount, p + 1))}>Next</button>
+                  </div>
+                </div></div>
             </>
           )}
 
@@ -2851,7 +3453,7 @@ function startEditProduct(product) {
                     <tbody>
                       {stockPurchases.map(p => (
                         <tr key={p.id}>
-                          <td>{p.purchaseDate}</td><td>{p.supplierName}</td><td>{p.productName}</td><td>{p.productSize || "—"}</td><td>{p.location || "Main Shop"}</td><td>{p.quantity}</td><td>{money(p.buyingPrice)}</td><td><strong>{money(p.total)}</strong></td>
+                          <td>{p.purchaseDate}</td><td>{p.supplierName}</td><td>{p.productName}</td><td>{p.productSize || "—"}</td><td>{p.location || "Main Shop"}</td><td>{p.quantity}</td><td><strong>{money(p.total)}</strong></td>
                           <td><button className="delete-button" onClick={() => deleteStockPurchase(p.id)}><Trash2 size={17} /></button></td>
                         </tr>
                       ))}
@@ -2918,7 +3520,7 @@ function startEditProduct(product) {
                 <div className="card">
                   <p>Low Stock</p>
                   <h2 style={{ color: "#d97706" }}>{lowStockProducts.length}</h2>
-                  <small>Only 1ΓÇô5 units remaining</small>
+                  <small>Products with 1 to 5 units available</small>
                 </div>
                 <div className="card">
                   <p>Out of Stock</p>
@@ -2927,7 +3529,372 @@ function startEditProduct(product) {
                 </div>
               </div>
 
+              <div className="table-card" style={{ marginTop: "20px", padding: "20px" }}>
+  <div className="table-heading">
+    <div>
+      <h3>Available Stock</h3>
+      <p className="muted">Open the full stock list to check quantities and stock value at each shop.</p>
+    </div>
+    <button
+      onClick={() => navigate("Available Stock")}
+      style={{
+        background: "linear-gradient(135deg, #1d4ed8, #2563eb)",
+        color: "#ffffff",
+        border: "none",
+        borderRadius: "10px",
+        padding: "13px 22px",
+        fontWeight: 700,
+        fontSize: "14px",
+        cursor: "pointer",
+        boxShadow: "0 4px 12px rgba(37, 99, 235, 0.22)",
+        transition: "transform 0.2s ease, box-shadow 0.2s ease"
+      }}
+    >
+      View Available Stock →
+    </button>
+  </div>
+</div><div className="table-card" style={{ marginTop: "20px" }}>
+                <div className="table-card inventory-report-card" style={{ marginTop: "20px", padding: "20px" }}>
+                  <h3>Stock Movement Report</h3>
+                  <p className="muted">
+                    Review opening stock, stock received, sales, transfers and closing stock for a selected period.
+                  </p>
+
+                  <div style={{ display: "flex", gap: "12px", flexWrap: "wrap", margin: "16px 0" }}>
+                    <select
+                      value={stockReportMode}
+                      onChange={e => setStockReportMode(e.target.value)}
+                      style={{ padding: "10px", border: "1px solid #d1d5db", borderRadius: "8px" }}
+                    >
+                      <option value="daily">Daily report</option>
+                      <option value="monthly">Monthly report</option>
+                    </select>
+
+                    {stockReportMode === "daily" ? (
+                      <input
+                        type="date"
+                        value={stockReportDate}
+                        onChange={e => setStockReportDate(e.target.value)}
+                        style={{ padding: "10px", border: "1px solid #d1d5db", borderRadius: "8px" }}
+                      />
+                    ) : (
+                      <input
+                        type="month"
+                        value={stockReportMonth}
+                        onChange={e => setStockReportMonth(e.target.value)}
+                        style={{ padding: "10px", border: "1px solid #d1d5db", borderRadius: "8px" }}
+                      />
+                    )}
+
+                    <select
+                      value={stockReportProduct}
+                      onChange={e => setStockReportProduct(e.target.value)}
+                      style={{ padding: "10px", border: "1px solid #d1d5db", borderRadius: "8px" }}
+                    >
+                      <option value="all">All products</option>
+                      {products.map(product => (
+                        <option key={product.id} value={String(product.id)}>{product.name}</option>
+                      ))}
+                    </select>
+
+                    <select
+                      value={stockReportLocation}
+                      onChange={e => setStockReportLocation(e.target.value)}
+                      style={{ padding: "10px", border: "1px solid #d1d5db", borderRadius: "8px" }}
+                    >
+                      {shopLocations.map(location => (
+                        <option key={location} value={location}>{location}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))",
+                    gap: "14px",
+                    margin: "16px 0"
+                  }}>
+                    {[
+                      {
+                        label: "Total Stock Value",
+                        value: money(stockBatches
+                          .filter(batch =>
+                            stockReportRows.some(row => String(row.id) === String(batch.productId)) &&
+                            normalizeLocation(batch.location || "Main Shop") === normalizeLocation(stockReportLocation) &&
+                            Number(batch.quantityRemaining || 0) > 0
+                          )
+                          .reduce((sum, batch) =>
+                            sum + Number(batch.quantityRemaining || 0) * Number(batch.unitCost || 0), 0
+                          )),
+                        note: "Current remaining stock at FIFO cost"
+                      },
+                      {
+                        label: "Opening Stock",
+                        value: stockReportRows.reduce((sum, row) => sum + Number(row.opening || 0), 0).toLocaleString(),
+                        note: "Reconstructed from recorded movements"
+                      },
+                      {
+                        label: "Stock Received",
+                        value: stockReportRows.reduce((sum, row) => sum + Number(row.received || 0), 0).toLocaleString(),
+                        note: "Purchases in the selected period"
+                      },
+                      {
+                        label: "Stock Sold",
+                        value: stockReportRows.reduce((sum, row) => sum + Number(row.sold || 0), 0).toLocaleString(),
+                        note: "Recorded sales in the selected period"
+                      },
+                      {
+                        label: "Stock Adjustments",
+                        value: "Not tracked",
+                        note: "No separate adjustment records are available"
+                      },
+                      {
+                        label: "Closing Stock",
+                        value: stockReportRows.reduce((sum, row) => sum + Number(row.closing || 0), 0).toLocaleString(),
+                        note: "Reconstructed from recorded movements"
+                      }
+                    ].map(card => (
+                      <div key={card.label} style={{
+                        padding: "16px",
+                        border: "1px solid #e2e8f0",
+                        borderRadius: "12px",
+                        background: "#ffffff",
+                        minHeight: "112px",
+                        boxShadow: "0 1px 3px rgba(15, 23, 42, 0.05)"
+                      }}>
+                        <small style={{
+                          color: "#64748b",
+                          fontWeight: 600,
+                          display: "block",
+                          marginBottom: "10px"
+                        }}>{card.label}</small>
+                        <div style={{
+                          fontSize: "21px",
+                          fontWeight: 750,
+                          color: "#0f172a",
+                          overflowWrap: "anywhere"
+                        }}>{card.value}</div>
+                        <small style={{
+                          color: "#94a3b8",
+                          display: "block",
+                          marginTop: "8px",
+                          fontSize: "11px"
+                        }}>{card.note}</small>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="table-scroll">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Product</th>
+                          <th>Sizes</th>
+                          <th>Opening</th>
+                          <th>Received</th>
+                          <th>Sold / Reduced</th>
+                          <th>Transfer In</th>
+                          <th>Transfer Out</th>
+                          <th>Closing</th>
+                          <th>Current Stock</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {stockReportRows.map(row => (
+                          <tr key={row.id}>
+                            <td><strong>{row.name}</strong></td>
+                            <td>
+                              {productVariants
+                                .filter(variant => String(variant.productId) === String(row.id))
+                                .map(variant => variant.name)
+                                .filter(Boolean)
+                                .join(", ") || "Unassigned"}
+                            </td>
+                            <td>{Number(row.opening).toLocaleString()}</td>
+                            <td>{Number(row.received).toLocaleString()}</td>
+                            <td>{Number(row.sold).toLocaleString()}</td>
+                            <td>{Number(row.transferIn).toLocaleString()}</td>
+                            <td>{Number(row.transferOut).toLocaleString()}</td>
+                            <td><strong>{Number(row.closing).toLocaleString()}</strong></td>
+                            <td><strong>{Number(row.current).toLocaleString()}</strong></td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                    {stockReportRows.length === 0 && (
+                      <p style={{ padding: "16px", textAlign: "center" }}>No products found.</p>
+                    )}
+                  </div>
+
+                  <p className="muted" style={{ marginTop: "12px", fontSize: "12px" }}>
+                    Opening and closing figures are reconstructed from recorded purchases, sales and transfers.
+                    Older movements that were never recorded may cause differences. Size-level current quantities
+                    are shown in the table below.
+                  </p>
+                </div>
+                <h3 className="inventory-size-heading">Inventory by Product Size / Measurement</h3>
+                <p className="muted">Each size is listed separately with its actual remaining quantity at each shop.</p>
+                <div className="table-scroll">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Product</th><th>Size / Measurement</th><th>Total Remaining</th>
+                        {shopLocations.map(location => <th key={location}>{location}</th>)}
+                        <th>Remaining Stock Value (FIFO)</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {productVariants.map(variant => {
+                        const product = products.find(item => String(item.id) === String(variant.productId));
+                        if (!product) return null;
+                        const totalRemaining = getVariantStock(variant.id);
+                        const sizeValue = stockBatches
+                          .filter(batch => {
+                            const sameVariant = String(batch.variantId) === String(variant.id);
+                            const sameLegacySize = !batch.variantId &&
+                              String(batch.productId) === String(variant.productId) &&
+                              normalizeProductSize(batch.productSize || batch.size) === normalizeProductSize(variant.name);
+                            return (sameVariant || sameLegacySize) && Number(batch.quantityRemaining || 0) > 0;
+                          })
+                          .reduce((sum, batch) => sum + Number(batch.quantityRemaining || 0) * Number(batch.unitCost || 0), 0);
+                        return (
+                          <tr key={variant.id}>
+                            <td><strong>{product.name}</strong></td>
+                            <td>{variant.name || "—"}</td>
+                            <td><strong>{totalRemaining}</strong></td>
+                            {shopLocations.map(location => (
+                              <td key={location}>{getVariantStock(variant.id, location)}</td>
+                            ))}
+                            <td>{money(sizeValue)}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                  {productVariants.length === 0 && <p>No product sizes / measurements have been registered yet.</p>}
+                </div>
+              </div>
+
               <div className="table-card">
+                <h3>FIFO Stock Batches</h3>
+                <div className="table-scroll">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Purchase date</th><th>Product</th><th>Size / Measurement</th><th>Supplier</th>
+                        <th>Shop</th><th>Stock age</th><th>Original quantity</th><th>Remaining quantity</th>
+                        <th>Unit cost</th><th>Remaining value</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {stockBatches
+                        .slice()
+                        .sort((a, b) =>
+                          String(a.purchaseDate).localeCompare(String(b.purchaseDate)) ||
+                          a.id - b.id
+                        )
+                        .map(b => (
+                          <tr key={b.id}>
+                            <td>{b.purchaseDate}</td>
+                            <td>{products.find(p => String(p.id) === String(b.productId))?.name || "Product"}</td>
+                            <td>{productVariants.find(v => String(v.id) === String(b.variantId))?.name || b.productSize || b.size || stockPurchases.find(p => String(p.id) === String(b.purchaseId))?.productSize || (productVariants.filter(v => String(v.productId) === String(b.productId)).length === 1 ? productVariants.find(v => String(v.productId) === String(b.productId))?.name : null) || "—"}</td>
+                            <td>{b.supplierName}</td>
+                            <td>{b.location || "Main Shop"}</td>
+                            <td><span className={getStockAgeStatus(b) === "New Stock" ? "profit" : "muted"}>{getStockAgeStatus(b)}</span></td>
+                            <td>{b.quantityReceived}</td>
+                            <td>{b.quantityRemaining}</td>
+                            <td>{money(b.unitCost)}</td>
+                            <td>{money(Number(b.quantityRemaining || 0) * Number(b.unitCost || 0))}</td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
+                  {stockBatches.length === 0 && <p>No stock batches found.</p>}
+                </div>
+              </div>
+
+
+            
+              <div className="table-card" style={{ marginTop: "24px" }}>
+                <h3>Stock Movement History</h3>
+                <p className="muted">This shows exactly why stock is reducing. Look at the "Type" column.</p>
+                <div className="table-scroll">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Date</th>
+                        <th>Product</th>
+                        <th>Type</th>
+                        <th>Quantity Change</th>
+                        <th>Shop</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {[
+                        ...stockPurchases.map(p => ({
+                          date: p.purchaseDate || p.createdAt,
+                          product: `${p.productName}${p.productSize ? ` (${p.productSize})` : ""}`,
+                          type: "Stock In (Purchase)",
+                          qty: "+" + p.quantity,
+                          shop: p.location || "Main Shop"
+                        })),
+                        ...sales.map(s => ({
+                          date: s.createdAt,
+                          product: `${s.productName}${s.productSize ? ` (${s.productSize})` : ""}`,
+                          type: "Sale (Sold)",
+                          qty: "-" + s.quantity,
+                          shop: s.location || "Main Shop"
+                        })),
+                        ...stockTransfers.map(t => ({
+                          date: t.transferDate,
+                          product: t.productName,
+                          type: "Transfer Out",
+                          qty: "-" + t.quantity,
+                          shop: t.fromLocation
+                        })),
+                        ...stockTransfers.map(t => ({
+                          date: t.transferDate,
+                          product: t.productName,
+                          type: "Transfer In",
+                          qty: "+" + t.quantity,
+                          shop: t.toLocation
+                        }))
+                      ]
+                      .sort((a, b) => new Date(b.date) - new Date(a.date))
+                      .slice(0, 50)
+                      .map((log, index) => (
+                        <tr key={index}>
+                          <td>{new Date(log.date).toLocaleDateString()}</td>
+                          <td>{log.product}</td>
+                          <td style={{ color: log.qty.startsWith("-") ? "#dc2626" : "#16a34a", fontWeight: "bold" }}>
+                            {log.type}
+                          </td>
+                          <td style={{ color: log.qty.startsWith("-") ? "#dc2626" : "#16a34a", fontWeight: "bold" }}>
+                            {log.qty}
+                          </td>
+                          <td>{log.shop}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+</>
+          )}
+
+          {/* AVAILABLE STOCK PAGE */}
+{activePage === "Available Stock" && (
+  <>
+    <div className="page-heading">
+      <div>
+        <h2>Available Stock by Shop</h2>
+        <p className="muted">Check product quantities, stock status and actual FIFO stock value.</p>
+      </div>
+      <button className="refresh-button" onClick={() => navigate("Inventory")}>
+        Back to Inventory
+      </button>
+    </div>
+<div className="table-card">
                 <div className="table-heading">
                   <div>
                     <h3>Stock by Shop</h3>
@@ -2991,7 +3958,7 @@ function startEditProduct(product) {
                     </thead>
                     <tbody>
                       {filteredStockProducts.map(p => {
-                        const quantity = Number(p.quantity || 0);
+                        const quantity = getProductAvailableUnits(p.id);
                         const status = quantity <= 0
                           ? "Out of Stock"
                           : quantity <= 5
@@ -3009,6 +3976,14 @@ function startEditProduct(product) {
                             <td>
                               <strong>{p.name}</strong>
                               <small>{p.sku || "No product code"}</small>
+                              <small style={{ display: "block", marginTop: "4px", whiteSpace: "normal" }}>
+                                Sizes: {productVariants.some(v => String(v.productId) === String(p.id))
+                                  ? productVariants
+                                      .filter(v => String(v.productId) === String(p.id))
+                                      .map(v => v.name)
+                                      .join(", ")
+                                  : "Not configured"}
+                              </small>
                             </td>
                             <td>{p.category || "Uncategorized"}</td>
                             <td>
@@ -3056,114 +4031,9 @@ function startEditProduct(product) {
                   )}
                 </div>
               </div>
-              <div className="table-card">
-                <h3>FIFO Stock Batches</h3>
-                <div className="table-scroll">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Purchase date</th><th>Product</th><th>Size / Measurement</th><th>Supplier</th>
-                        <th>Shop</th><th>Stock age</th><th>Original quantity</th><th>Remaining quantity</th>
-                        <th>Unit cost</th><th>Remaining value</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {stockBatches
-                        .slice()
-                        .sort((a, b) =>
-                          String(a.purchaseDate).localeCompare(String(b.purchaseDate)) ||
-                          a.id - b.id
-                        )
-                        .map(b => (
-                          <tr key={b.id}>
-                            <td>{b.purchaseDate}</td>
-                            <td>{products.find(p => String(p.id) === String(b.productId))?.name || "Product"}</td>
-                            <td>{productVariants.find(v => String(v.id) === String(b.variantId))?.name || "—"}</td>
-                            <td>{b.supplierName}</td>
-                            <td>{b.location || "Main Shop"}</td>
-                            <td><span className={getStockAgeStatus(b) === "New Stock" ? "profit" : "muted"}>{getStockAgeStatus(b)}</span></td>
-                            <td>{b.quantityReceived}</td>
-                            <td>{b.quantityRemaining}</td>
-                            <td>{money(b.unitCost)}</td>
-                            <td>{money(Number(b.quantityRemaining || 0) * Number(b.unitCost || 0))}</td>
-                          </tr>
-                        ))}
-                    </tbody>
-                  </table>
-                  {stockBatches.length === 0 && <p>No stock batches found.</p>}
-                </div>
-              </div>
-
-
-            
-              <div className="table-card" style={{ marginTop: "24px" }}>
-                <h3>Stock Movement History</h3>
-                <p className="muted">This shows exactly why stock is reducing. Look at the "Type" column.</p>
-                <div className="table-scroll">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Date</th>
-                        <th>Product</th>
-                        <th>Type</th>
-                        <th>Quantity Change</th>
-                        <th>Shop</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {[
-                        ...stockPurchases.map(p => ({
-                          date: p.purchaseDate || p.createdAt,
-                          product: p.productName,
-                          type: "Stock In (Purchase)",
-                          qty: "+" + p.quantity,
-                          shop: p.location || "Main Shop"
-                        })),
-                        ...sales.map(s => ({
-                          date: s.createdAt,
-                          product: s.productName,
-                          type: "Sale (Sold)",
-                          qty: "-" + s.quantity,
-                          shop: s.location || "Main Shop"
-                        })),
-                        ...stockTransfers.map(t => ({
-                          date: t.transferDate,
-                          product: t.productName,
-                          type: "Transfer Out",
-                          qty: "-" + t.quantity,
-                          shop: t.fromLocation
-                        })),
-                        ...stockTransfers.map(t => ({
-                          date: t.transferDate,
-                          product: t.productName,
-                          type: "Transfer In",
-                          qty: "+" + t.quantity,
-                          shop: t.toLocation
-                        }))
-                      ]
-                      .sort((a, b) => new Date(b.date) - new Date(a.date))
-                      .slice(0, 50)
-                      .map((log, index) => (
-                        <tr key={index}>
-                          <td>{new Date(log.date).toLocaleDateString()}</td>
-                          <td>{log.product}</td>
-                          <td style={{ color: log.qty.startsWith("-") ? "#dc2626" : "#16a34a", fontWeight: "bold" }}>
-                            {log.type}
-                          </td>
-                          <td style={{ color: log.qty.startsWith("-") ? "#dc2626" : "#16a34a", fontWeight: "bold" }}>
-                            {log.qty}
-                          </td>
-                          <td>{log.shop}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-</>
-          )}
-
-          {/* MOVE STOCK */}
+                </>
+)}
+{/* MOVE STOCK */}
           {activePage === "Move Stock" && (
             <>
               <div className="page-heading">
@@ -3194,7 +4064,7 @@ function startEditProduct(product) {
                         <option value="">Choose a product</option>
                         {products.map(product => (
                           <option key={product.id} value={product.id}>
-                            {product.name}
+                            {product.name} — Size: {getProductSizeLabel(product.id)}
                           </option>
                         ))}
                       </select>
@@ -3289,7 +4159,7 @@ function startEditProduct(product) {
                       {stockTransfers.map(transfer => (
                         <tr key={transfer.id}>
                           <td>{transfer.transferDate}</td>
-                          <td>{transfer.productName}</td>
+                          <td>{transfer.productName} {transfer.productSize ? `(${transfer.productSize})` : ""}</td>
                           <td>{transfer.fromLocation}</td>
                           <td>{transfer.toLocation}</td>
                           <td>{transfer.quantity}</td>
@@ -3662,6 +4532,23 @@ function startEditProduct(product) {
                 <Printer size={18} /> Print Business Report
               </button>
 
+              <button
+                type="button"
+                onClick={() => setShowReportGraphs(value => !value)}
+                style={{
+                  padding: "11px 18px",
+                  margin: "12px 8px",
+                  background: "#2563eb",
+                  color: "#fff",
+                  border: "none",
+                  borderRadius: "8px",
+                  cursor: "pointer",
+                  fontWeight: "600"
+                }}
+              >
+                <ChartNoAxesCombined size={18} />
+                {showReportGraphs ? "Hide Performance Graphs" : "View Performance Graphs"}
+              </button>
               <div style={{ margin: "20px 0" }}>
                 <label>Report period: </label>
                 <select
@@ -3706,6 +4593,130 @@ function startEditProduct(product) {
                 ))}
               </div>
 
+              {showReportGraphs && (
+                <div style={{
+                  margin: "25px 0",
+                  padding: "20px",
+                  background: "var(--card-bg, #fff)",
+                  border: "1px solid var(--border-color, #e5e7eb)",
+                  borderRadius: "14px"
+                }}>
+                  <h2>Business Performance Dashboard</h2>
+                  <p style={{ opacity: 0.7 }}>
+                    Actual business performance for the selected report period.
+                  </p>
+
+                  <div style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
+                    gap: "22px"
+                  }}>
+
+                    <div className="table-card">
+                      <h3>Sales Performance</h3>
+                      {reportSalesTrend.length === 0 ? (
+                        <p>No sales data available.</p>
+                      ) : (
+                        <ResponsiveContainer width="100%" height={300}>
+                          <BarChart data={reportSalesTrend}>
+                            <CartesianGrid strokeDasharray="3 3" />
+                            <XAxis dataKey="date" tick={{ fontSize: 10 }} />
+                            <YAxis />
+                            <Tooltip formatter={value => money(value)} />
+                            <Legend />
+                            <Bar dataKey="sales" name="Sales value" fill="#2563eb" />
+                          </BarChart>
+                        </ResponsiveContainer>
+                      )}
+                    </div>
+
+                    <div className="table-card">
+                      <h3>Profit and Expenses</h3>
+                      <ResponsiveContainer width="100%" height={300}>
+                        <BarChart data={reportFinancialChart}>
+                          <CartesianGrid strokeDasharray="3 3" />
+                          <XAxis dataKey="name" tick={{ fontSize: 10 }} />
+                          <YAxis />
+                          <Tooltip formatter={value => money(value)} />
+                          <Bar dataKey="amount" name="Amount (UGX)" fill="#16a34a" />
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+
+                    <div className="table-card">
+                      <h3>Customer Payment Methods</h3>
+                      {reportPaymentChart.length === 0 ? (
+                        <p>No payment records available.</p>
+                      ) : (
+                        <ResponsiveContainer width="100%" height={300}>
+                          <PieChart>
+                            <Pie
+                              data={reportPaymentChart}
+                              dataKey="value"
+                              nameKey="name"
+                              cx="50%"
+                              cy="50%"
+                              outerRadius={95}
+                              label
+                            />
+                            <Tooltip formatter={value => money(value)} />
+                            <Legend />
+                          </PieChart>
+                        </ResponsiveContainer>
+                      )}
+                    </div>
+
+                    <div className="table-card">
+                      <h3>Best-selling Products</h3>
+                      {reportProductChart.length === 0 ? (
+                        <p>No products sold in this period.</p>
+                      ) : (
+                        <ResponsiveContainer width="100%" height={300}>
+                          <BarChart data={reportProductChart} layout="vertical">
+                            <CartesianGrid strokeDasharray="3 3" />
+                            <XAxis type="number" />
+                            <YAxis
+                              type="category"
+                              dataKey="name"
+                              width={100}
+                              tick={{ fontSize: 10 }}
+                            />
+                            <Tooltip />
+                            <Bar dataKey="units" name="Units sold" fill="#f59e0b" />
+                          </BarChart>
+                        </ResponsiveContainer>
+                      )}
+                    </div>
+
+                    <div className="table-card">
+                      <h3>Stock Performance</h3>
+                      <ResponsiveContainer width="100%" height={280}>
+                        <BarChart data={reportStockChart}>
+                          <CartesianGrid strokeDasharray="3 3" />
+                          <XAxis dataKey="name" />
+                          <YAxis />
+                          <Tooltip />
+                          <Bar dataKey="units" name="Units" fill="#0891b2" />
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowReportGraphs(false)}
+                    style={{
+                      marginTop: "20px",
+                      padding: "10px 18px",
+                      borderRadius: "8px",
+                      cursor: "pointer"
+                    }}
+                  >
+                    Back to Business Reports
+                  </button>
+                </div>
+              )}
               <h3>Customer payments by method</h3>
               {reportPaymentMethods.length === 0 ? (
                 <p>No customer payments recorded in this period.</p>
@@ -3757,6 +4768,11 @@ function startEditProduct(product) {
               <p>Gross profit: <strong>{money(reportGrossProfit)}</strong></p>
               <p>Less business expenses: <strong>{money(reportExpenseTotal)}</strong></p>
               <p>Net profit: <strong>{money(reportNetProfit)}</strong></p>
+              {reportSalesMissingCost > 0 && (
+                <p className="error-message">
+                  Cost information is missing for {reportSalesMissingCost} sale(s) in this period. Their profit is not guessed, so reported profit is incomplete until their actual historical buying costs are recorded.
+                </p>
+              )}
 
               <p style={{ opacity: 0.7, fontSize: "13px" }}>
                 Stock purchases are shown separately and are not subtracted again
@@ -4021,6 +5037,45 @@ function startEditProduct(product) {
           )}
 
         </section>
+      {/* TRASH RESTORE / PERMANENT DELETE OWNER VERIFICATION */}
+      {(pendingRestoreId !== null || pendingPermanentDeleteId !== null) && (
+        <div className="modal-overlay" style={{
+          position: "fixed", inset: 0, backgroundColor: "rgba(0,0,0,0.5)",
+          display: "flex", alignItems: "center", justifyContent: "center", zIndex: 1100
+        }}>
+          <div className="modal-content" style={{
+            background: "#fff", padding: "24px", borderRadius: "12px",
+            width: "100%", maxWidth: "400px"
+          }}>
+            <h3>{pendingRestoreId !== null ? "Confirm Product Restore" : "Confirm Permanent Deletion"}</h3>
+            <p>
+              {pendingRestoreId !== null
+                ? "Enter the owner's email and password to restore this product."
+                : "This permanently removes this product and its associated stock. Sales, payments and financial history will remain."}
+            </p>
+            <form onSubmit={confirmTrashAction}>
+              <label style={{ display: "block", marginBottom: "12px" }}>
+                Owner Email
+                <input type="email" value={deleteEmail}
+                  onChange={e => setDeleteEmail(e.target.value)}
+                  required disabled={deleteBusy} style={{ display: "block", width: "100%", padding: "10px" }} />
+              </label>
+              <label style={{ display: "block", marginBottom: "16px" }}>
+                Owner Password
+                <input type="password" value={deletePassword}
+                  onChange={e => setDeletePassword(e.target.value)}
+                  required disabled={deleteBusy} style={{ display: "block", width: "100%", padding: "10px" }} />
+              </label>
+              <button type="button" className="secondary-button"
+                onClick={cancelTrashAction} disabled={deleteBusy}>Cancel</button>
+              <button type="submit" className="primary-button"
+                disabled={deleteBusy} style={{ marginLeft: "8px" }}>
+                {deleteBusy ? "Verifying..." : pendingRestoreId !== null ? "Confirm Restore" : "Permanently Delete"}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
       {/* DELETE CONFIRMATION MODAL */}
       {pendingDeleteId !== null && (
         <div className="modal-overlay" style={{
@@ -4172,6 +5227,33 @@ function startEditProduct(product) {
 }
 
 export default App;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
